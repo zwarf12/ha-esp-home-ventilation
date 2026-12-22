@@ -140,11 +140,15 @@ class FakeEntry:
         data: dict[str, Any],
         entry_id: str = "entry1",
         domain: str = "home_ventilation",
+        source: str = "user",
+        disabled_by: Any = None,
     ) -> None:
         self.data = data
         self.options: dict[str, Any] = {}
         self.entry_id = entry_id
         self.domain = domain
+        self.source = source
+        self.disabled_by = disabled_by
         self.title = "Home Ventilation"
         self.update_listeners: list[Callable[..., Any]] = []
         self._on_unload: list[Callable[[], None]] = []
@@ -171,10 +175,19 @@ class FakeConfigEntries:
         self.updates: list[dict[str, Any]] = []
         self.reloads: list[str] = []
 
-    def async_entries(self, domain: str | None = None) -> list[FakeEntry]:
-        """Return entries, optionally filtered by domain."""
+    def async_entries(
+        self,
+        domain: str | None = None,
+        include_ignore: bool = True,
+        include_disabled: bool = True,
+    ) -> list[FakeEntry]:
+        """Return entries with HA's domain/ignore/disabled filtering."""
         return [
-            entry for entry in self.entries if domain is None or entry.domain == domain
+            entry
+            for entry in self.entries
+            if (domain is None or entry.domain == domain)
+            and (include_ignore or entry.source != "ignore")
+            and (include_disabled or not entry.disabled_by)
         ]
 
     def async_get_known_entry(self, entry_id: str) -> FakeEntry:

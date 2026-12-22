@@ -8,7 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryDisabler
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -19,14 +19,21 @@ from custom_components.home_ventilation.models import FloorConfig, FloorRuntime
 from custom_components.home_ventilation.update import async_setup_entry
 
 
-def _entry(entry_id: str, domain: str) -> ConfigEntry:
+def _entry(
+    entry_id: str,
+    domain: str,
+    *,
+    source: str = "user",
+    disabled_by: Any = None,
+) -> ConfigEntry:
     return ConfigEntry(
         entry_id=entry_id,
         domain=domain,
         title=domain,
         data={},
         options={},
-        source="user",
+        source=source,
+        disabled_by=disabled_by,
         version=1,
         minor_version=1,
         unique_id=None,
@@ -41,11 +48,18 @@ class _Entries:
     def __init__(self, items: list[ConfigEntry]) -> None:
         self.items = {item.entry_id: item for item in items}
 
-    def async_entries(self, domain: str | None = None) -> list[ConfigEntry]:
+    def async_entries(
+        self,
+        domain: str | None = None,
+        include_ignore: bool = True,
+        include_disabled: bool = True,
+    ) -> list[ConfigEntry]:
         return [
             item
             for item in self.items.values()
-            if domain is None or item.domain == domain
+            if (domain is None or item.domain == domain)
+            and (include_ignore or item.source != "ignore")
+            and (include_disabled or not item.disabled_by)
         ]
 
     def async_get_entry(self, entry_id: str) -> ConfigEntry | None:
@@ -195,6 +209,132 @@ def test_missing_mqtt_device_defers_then_relinks_without_fallback(
             assert len(added) == 1
             assert added[0].device_entry == mqtt_device
             assert added[0].registry_entry.device_id == mqtt_device.id
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_ignored_and_disabled_mqtt_entries_do_not_suppress_active_device(
+    tmp_path: Path,
+) -> None:
+    """Only the active MQTT entry participates in scoped device lookup."""
+
+    async def run() -> None:
+        hass, mqtt_entry, hv_entry, devices, entities, platform = await _registry_hass(
+            tmp_path
+        )
+        try:
+            ignored = _entry("mqtt-ignored", "mqtt", source="ignore")
+            disabled = _entry(
+                "mqtt-disabled",
+                "mqtt",
+                disabled_by=ConfigEntryDisabler.USER,
+            )
+            hass.config_entries.items[ignored.entry_id] = ignored
+            hass.config_entries.items[disabled.entry_id] = disabled
+            mqtt_device = devices.async_get_or_create(
+                config_entry_id=mqtt_entry.entry_id,
+                identifiers={("mqtt", "homevent_ground")},
+                name="Active MQTT floor",
+            )
+            runtime = _Runtime()
+            hass.data.setdefault(DOMAIN, {})[hv_entry.entry_id] = runtime
+            added: list[Any] = []
+            await async_setup_entry(
+                hass,
+                hv_entry,
+                _entity_recorder(hass, hv_entry, entities, platform, added),
+            )
+            assert len(added) == 1
+            assert added[0].device_entry == mqtt_device
+            assert entities.async_get(added[0].entity_id).device_id == mqtt_device.id
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_multiple_active_mqtt_entries_are_searched_for_scoped_device(
+    tmp_path: Path,
+) -> None:
+    """A device in the second active entry is found instead of adding nothing."""
+
+    async def run() -> None:
+        (
+            hass,
+            _first_entry,
+            hv_entry,
+            devices,
+            entities,
+            platform,
+        ) = await _registry_hass(tmp_path)
+        try:
+            second_entry = _entry("mqtt-second", "mqtt")
+            hass.config_entries.items[second_entry.entry_id] = second_entry
+            mqtt_device = devices.async_get_or_create(
+                config_entry_id=second_entry.entry_id,
+                identifiers={("mqtt", "homevent_ground")},
+                name="Second MQTT floor",
+            )
+            runtime = _Runtime()
+            hass.data.setdefault(DOMAIN, {})[hv_entry.entry_id] = runtime
+            added: list[Any] = []
+            await async_setup_entry(
+                hass,
+                hv_entry,
+                _entity_recorder(hass, hv_entry, entities, platform, added),
+            )
+            assert len(added) == 1
+            assert added[0].device_entry == mqtt_device
+            assert entities.async_get(added[0].entity_id).device_id == mqtt_device.id
+        finally:
+            await hass.async_stop(force=True)
+
+    asyncio.run(run())
+
+
+def test_deleted_and_recreated_mqtt_device_relinks_existing_entity(
+    tmp_path: Path,
+) -> None:
+    """Device removal marks the floor and same-identifier recreation restores it."""
+
+    async def run() -> None:
+        hass, mqtt_entry, hv_entry, devices, entities, platform = await _registry_hass(
+            tmp_path
+        )
+        try:
+            original = devices.async_get_or_create(
+                config_entry_id=mqtt_entry.entry_id,
+                identifiers={("mqtt", "homevent_ground")},
+                name="Original MQTT floor",
+            )
+            runtime = _Runtime()
+            hass.data.setdefault(DOMAIN, {})[hv_entry.entry_id] = runtime
+            added: list[Any] = []
+            await async_setup_entry(
+                hass,
+                hv_entry,
+                _entity_recorder(hass, hv_entry, entities, platform, added),
+            )
+            assert len(added) == 1
+            entity_id = added[0].entity_id
+
+            devices.async_remove_device(original.id)
+            await hass.async_block_till_done()
+            assert entities.async_get(entity_id).device_id is None
+
+            recreated = devices.async_get_or_create(
+                config_entry_id=mqtt_entry.entry_id,
+                identifiers={("mqtt", "homevent_ground")},
+                name="Recreated MQTT floor",
+            )
+            await hass.async_block_till_done()
+            # HA may deliberately reuse the deleted device's ID; either way the
+            # detached entity must be linked to this recreated registry object.
+            assert entities.async_get(entity_id).device_id == recreated.id
+            assert added[0].device_entry == recreated
+            assert len(added) == 1
         finally:
             await hass.async_stop(force=True)
 

@@ -5,9 +5,11 @@
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
-from fakes import FakeHass, FakeMqttRegistry, node_payload
+from fakes import FakeHass, FakeMessage, FakeMqttRegistry, node_payload
+from homeassistant.core import HassJobType, get_hassjob_callable_job_type
 
 import custom_components.home_ventilation.mqtt as mqtt_module
 from custom_components.home_ventilation.const import (
@@ -80,6 +82,10 @@ def test_discovery_validation_and_fresh_probes(
         assert not manager.runtime["ground"].endpoint_stale
         manager.async_stop()
         assert registry.active_count() == 0
+        assert all(
+            get_hassjob_callable_job_type(item.callback) is HassJobType.Callback
+            for item in registry.subscriptions
+        )
 
     asyncio.run(run())
 
@@ -131,6 +137,10 @@ def test_version_verification_requires_a_live_target(
         assert caught.value.status == STATUS_VERIFICATION_TIMEOUT
         manager.async_stop()
         assert registry.active_count() == 0
+        assert all(
+            get_hassjob_callable_job_type(item.callback) is HassJobType.Callback
+            for item in registry.subscriptions
+        )
 
     asyncio.run(run())
 
@@ -173,6 +183,79 @@ def test_version_verification_subscribes_before_push(
         assert node.sw_version == "2.0.0"
         assert observations == [1]
         assert registry.active_count() == 0
+
+    asyncio.run(run())
+
+
+def test_version_verification_rejects_deferred_pre_gate_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A target handled after push but queued before gate opening stays rejected."""
+
+    async def run() -> None:
+        registry = FakeMqttRegistry()
+        topic = "homevent/ground/state/node"
+        registry.retained[topic] = node_payload(version="1.0.0")
+        monkeypatch.setattr(mqtt_module, "async_subscribe", registry.async_subscribe)
+        manager = MqttFloorManager(
+            FakeHass(tmp_path),
+            {"ground": FloorConfig("ground", "secret")},
+            lambda floor_id: None,
+        )
+        previous = NodeState("ground", "1.0.0", "192.0.2.2", 8266, "host")
+        push_finished = asyncio.Event()
+        deferred_after_push: list[bool] = []
+        original_publish = registry.async_publish
+        defer_next = True
+
+        async def publish_with_deferred_receipt(
+            topic_arg: str, payload: str, *, retain: bool = True
+        ) -> None:
+            nonlocal defer_next
+            if not defer_next:
+                await original_publish(topic_arg, payload, retain=retain)
+                return
+            defer_next = False
+            message = FakeMessage(topic_arg, payload)
+            for subscription in list(registry.subscriptions):
+                if subscription.active and registry.matches(
+                    subscription.topic, topic_arg
+                ):
+
+                    def deferred(
+                        subscription: Any = subscription, message: Any = message
+                    ) -> None:
+                        deferred_after_push.append(push_finished.is_set())
+                        subscription.callback(message)
+
+                    # No await follows: push finishes before this queued handler.
+                    asyncio.get_running_loop().call_soon(deferred)
+
+        monkeypatch.setattr(registry, "async_publish", publish_with_deferred_receipt)
+
+        async def push() -> None:
+            await registry.async_publish(
+                topic, node_payload(version="2.0.0"), retain=False
+            )
+            push_finished.set()
+
+        waiting = asyncio.create_task(
+            manager.async_wait_for_version("ground", "2.0.0", previous, push=push)
+        )
+        await push_finished.wait()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert deferred_after_push == [True]
+        assert not waiting.done()
+
+        # A newly received target after the gate opens still verifies normally.
+        await registry.async_publish(topic, node_payload(version="2.0.0"), retain=False)
+        assert (await waiting).sw_version == "2.0.0"
+        assert registry.active_count() == 0
+        assert all(
+            get_hassjob_callable_job_type(item.callback) is HassJobType.Callback
+            for item in registry.subscriptions
+        )
 
     asyncio.run(run())
 

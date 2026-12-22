@@ -569,6 +569,199 @@ def test_manual_replace_changes_offer_and_install_identity(
     asyncio.run(run())
 
 
+def test_concurrent_manual_uploads_cannot_save_in_reverse_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second upload cannot overtake the first flow's snapshot save."""
+
+    async def run() -> None:
+        entry = FakeEntry(
+            {
+                CONF_FLOORS: [{"floor_id": "ground", "ota_password": "secret"}],
+                CONF_OFFLINE: False,
+                CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+                CONF_USE_MANUAL_IMAGE: False,
+            }
+        )
+        hass = FakeHass(tmp_path, [entry])
+
+        def make_flow(flow_id: str) -> HomeVentilationOptionsFlow:
+            flow = HomeVentilationOptionsFlow()
+            flow.hass = hass
+            flow.handler = entry.entry_id
+            flow.flow_id = flow_id
+            flow.context = {"source": "options"}
+            return flow
+
+        first_data = b"first-image"
+        second_data = b"second-image"
+        add_upload(hass, "first", first_data, "first.bin")
+        add_upload(hass, "second", second_data, "second.bin")
+        original_consume = ImageStore.async_consume_upload
+        first_disk_written = asyncio.Event()
+        release_first = asyncio.Event()
+        second_attempted = asyncio.Event()
+        write_order: list[str] = []
+
+        async def controlled_consume(
+            self: ImageStore,
+            file_id: str,
+            version: str,
+            expected_sha256: str,
+            use_manual_image: bool = True,
+            *,
+            generation: int | None = None,
+        ) -> FirmwareImage:
+            if version == "3.0.0":
+                second_attempted.set()
+            image = await original_consume(
+                self,
+                file_id,
+                version,
+                expected_sha256,
+                use_manual_image,
+                generation=generation,
+            )
+            write_order.append(version)
+            if version == "2.0.0":
+                first_disk_written.set()
+                await release_first.wait()
+            return image
+
+        monkeypatch.setattr(ImageStore, "async_consume_upload", controlled_consume)
+        first_task = asyncio.create_task(
+            make_flow("manual-first").async_step_manual_image(
+                {
+                    "firmware_file": "first",
+                    "version": "2.0.0",
+                    "sha256": hashlib.sha256(first_data).hexdigest(),
+                    "use_manual_image": True,
+                }
+            )
+        )
+        await first_disk_written.wait()
+        second_task = asyncio.create_task(
+            make_flow("manual-second").async_step_manual_image(
+                {
+                    "firmware_file": "second",
+                    "version": "3.0.0",
+                    "sha256": hashlib.sha256(second_data).hexdigest(),
+                    "use_manual_image": True,
+                }
+            )
+        )
+        await asyncio.sleep(0)
+        assert not second_attempted.is_set()
+        assert not second_task.done()
+
+        release_first.set()
+        results = await asyncio.gather(first_task, second_task)
+        assert all(result["type"].value == "create_entry" for result in results)
+        assert write_order == ["2.0.0", "3.0.0"]
+        stored = await ImageStore(hass, tmp_path / "home_ventilation").async_load()
+        assert stored is not None
+        assert entry.data[CONF_MANUAL_IMAGE_IDENTITY] == {
+            "version": stored.version,
+            "sha256": stored.sha256,
+            "generation": stored.generation,
+        }
+        assert stored.version == "3.0.0"
+        assert stored.generation == 2
+
+    asyncio.run(run())
+
+
+def test_manual_upload_and_settings_save_preserve_unrelated_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A paused manual snapshot cannot overwrite a concurrent settings save."""
+
+    async def run() -> None:
+        entry = FakeEntry(
+            {
+                CONF_FLOORS: [{"floor_id": "ground", "ota_password": "secret"}],
+                CONF_OFFLINE: False,
+                CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+                CONF_USE_MANUAL_IMAGE: False,
+            }
+        )
+        hass = FakeHass(tmp_path, [entry])
+
+        def make_flow(flow_id: str) -> HomeVentilationOptionsFlow:
+            flow = HomeVentilationOptionsFlow()
+            flow.hass = hass
+            flow.handler = entry.entry_id
+            flow.flow_id = flow_id
+            flow.context = {"source": "options"}
+            return flow
+
+        data = b"manual-image"
+        add_upload(hass, "manual", data, "manual.bin")
+        original_consume = ImageStore.async_consume_upload
+        upload_started = asyncio.Event()
+        release_upload = asyncio.Event()
+
+        async def controlled_consume(
+            self: ImageStore,
+            file_id: str,
+            version: str,
+            expected_sha256: str,
+            use_manual_image: bool = True,
+            *,
+            generation: int | None = None,
+        ) -> FirmwareImage:
+            upload_started.set()
+            await release_upload.wait()
+            return await original_consume(
+                self,
+                file_id,
+                version,
+                expected_sha256,
+                use_manual_image,
+                generation=generation,
+            )
+
+        monkeypatch.setattr(ImageStore, "async_consume_upload", controlled_consume)
+        manual_task = asyncio.create_task(
+            make_flow("manual").async_step_manual_image(
+                {
+                    "firmware_file": "manual",
+                    "version": "2.0.0",
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "use_manual_image": True,
+                }
+            )
+        )
+        await upload_started.wait()
+        settings_task = asyncio.create_task(
+            make_flow("settings").async_step_settings(
+                {
+                    CONF_OFFLINE: True,
+                    CONF_REPOSITORY_URL: "https://github.com/example/project",
+                    CONF_USE_MANUAL_IMAGE: True,
+                }
+            )
+        )
+        await asyncio.sleep(0)
+        assert not settings_task.done()
+        assert entry.data[CONF_OFFLINE] is False
+
+        release_upload.set()
+        results = await asyncio.gather(manual_task, settings_task)
+        assert all(result["type"].value == "create_entry" for result in results)
+        assert entry.data[CONF_OFFLINE] is True
+        assert entry.data[CONF_REPOSITORY_URL] == "https://github.com/example/project"
+        stored = await ImageStore(hass, tmp_path / "home_ventilation").async_load()
+        assert stored is not None
+        assert entry.data[CONF_MANUAL_IMAGE_IDENTITY] == {
+            "version": stored.version,
+            "sha256": stored.sha256,
+            "generation": stored.generation,
+        }
+
+    asyncio.run(run())
+
+
 def test_entry_listener_reloads_once_per_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from homeassistant.components.mqtt import async_subscribe
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
@@ -119,6 +119,7 @@ class MqttFloorManager:
         self._started = False
 
     def _make_state_handler(self, floor_id: str, key: str) -> Callable[[Any], None]:
+        @callback
         def handle(message: Any) -> None:
             """Cache only the latest payload for status, never for install probes."""
             if floor_id not in self._runtime:
@@ -137,6 +138,7 @@ class MqttFloorManager:
 
         return handle
 
+    @callback
     def _handle_node(self, message: Any) -> None:
         """Validate retained node JSON and ignore malformed/mismatched messages."""
         try:
@@ -192,6 +194,7 @@ class MqttFloorManager:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[str] = loop.create_future()
 
+        @callback
         def received(message: Any) -> None:
             if not future.done():
                 future.set_result(_payload_text(message.payload))
@@ -240,6 +243,7 @@ class MqttFloorManager:
         topic = f"{MQTT_TOPIC_PREFIX}/{floor_id}/{MQTT_STATE_NODE}"
         accept_live = push is None
 
+        @callback
         def received(message: Any) -> None:
             if future.done() or not accept_live or getattr(message, "retain", False):
                 return
@@ -253,6 +257,11 @@ class MqttFloorManager:
             if node != previous and node.sw_version == target:
                 future.set_result(node)
 
+        @callback
+        def open_live_gate() -> None:
+            nonlocal accept_live
+            accept_live = True
+
         try:
             unsubscribe = await async_subscribe(
                 self.hass, topic, received, qos=0, encoding="utf-8"
@@ -264,8 +273,10 @@ class MqttFloorManager:
             if push is not None:
                 await push()
                 # Even a live target received during the transfer is pre-flash
-                # from the verification state machine's perspective.
-                accept_live = True
+                # from the verification state machine's perspective. Open the
+                # gate on the next loop turn so callbacks already queued before
+                # push completion still observe the closed gate.
+                loop.call_soon(open_live_gate)
             return await asyncio.wait_for(future, VERSION_VERIFY_TIMEOUT_SECONDS)
         except TimeoutError as err:
             raise InstallationError(STATUS_VERIFICATION_TIMEOUT) from err

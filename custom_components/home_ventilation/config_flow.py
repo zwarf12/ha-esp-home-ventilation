@@ -6,14 +6,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 import ipaddress
 from pathlib import Path
 import re
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
 # HA 2026.12 installs its supported voluptuous compatibility alias at import.
@@ -45,6 +47,11 @@ from .version import parse_version
 
 _FLOOR_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+# Locks are shared by every options-flow instance for an entry on one HA object.
+# Weak keys avoid retaining test/HA instances and keep locks off closed loops.
+_SNAPSHOT_LOCKS: WeakKeyDictionary[HomeAssistant, dict[str, asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
 
 
 def validate_floor_id(value: str) -> str:
@@ -238,6 +245,11 @@ class HomeVentilationConfigFlow(ConfigFlow, domain=DOMAIN):
 class HomeVentilationOptionsFlow(OptionsFlow):
     """Manage floors, repository settings, and manual images atomically."""
 
+    def _snapshot_lock(self) -> asyncio.Lock:
+        """Return the lock shared by all complete-snapshot writers for entry."""
+        locks = _SNAPSHOT_LOCKS.setdefault(self.hass, {})
+        return locks.setdefault(self.config_entry.entry_id, asyncio.Lock())
+
     def _snapshot(self) -> dict[str, Any]:
         return deepcopy(dict(self.config_entry.data))
 
@@ -262,41 +274,44 @@ class HomeVentilationOptionsFlow(OptionsFlow):
     ) -> dict[str, Any]:
         """Add, edit, or remove one floor in a complete entry.data save."""
         errors: dict[str, str] = {}
-        snapshot = self._snapshot()
-        floors = [FloorConfig.from_dict(item) for item in snapshot.get(CONF_FLOORS, [])]
-        if user_input is not None:
-            floor_id = user_input[CONF_FLOOR_ID]
-            existing = next(
-                (item for item in floors if item.floor_id == floor_id), None
-            )
-            try:
-                if user_input.get(CONF_REMOVE_FLOOR, False):
-                    if existing is None:
-                        raise vol.Invalid("unknown_floor")
-                    floors = [item for item in floors if item.floor_id != floor_id]
-                else:
-                    password = user_input.get(CONF_OTA_PASSWORD, "")
-                    if existing is not None and not password:
-                        password = existing.ota_password
-                    validate_password(password)
-                    replacement = FloorConfig(
-                        floor_id=floor_id,
-                        ota_password=password,
-                        display_name=user_input.get(CONF_DISPLAY_NAME) or None,
-                        host_override=user_input.get(CONF_HOST_OVERRIDE) or None,
-                    )
-                    floors = [item for item in floors if item.floor_id != floor_id] + [
-                        replacement
-                    ]
-                snapshot[CONF_FLOORS] = [item.to_dict() for item in floors]
-                return self._save(snapshot)
-            except vol.Invalid as err:
-                field = (
-                    CONF_OTA_PASSWORD
-                    if str(err) == "invalid_ota_password"
-                    else CONF_FLOOR_ID
+        async with self._snapshot_lock():
+            snapshot = self._snapshot()
+            floors = [
+                FloorConfig.from_dict(item) for item in snapshot.get(CONF_FLOORS, [])
+            ]
+            if user_input is not None:
+                floor_id = user_input[CONF_FLOOR_ID]
+                existing = next(
+                    (item for item in floors if item.floor_id == floor_id), None
                 )
-                errors[field] = str(err)
+                try:
+                    if user_input.get(CONF_REMOVE_FLOOR, False):
+                        if existing is None:
+                            raise vol.Invalid("unknown_floor")
+                        floors = [item for item in floors if item.floor_id != floor_id]
+                    else:
+                        password = user_input.get(CONF_OTA_PASSWORD, "")
+                        if existing is not None and not password:
+                            password = existing.ota_password
+                        validate_password(password)
+                        replacement = FloorConfig(
+                            floor_id=floor_id,
+                            ota_password=password,
+                            display_name=user_input.get(CONF_DISPLAY_NAME) or None,
+                            host_override=user_input.get(CONF_HOST_OVERRIDE) or None,
+                        )
+                        floors = [
+                            item for item in floors if item.floor_id != floor_id
+                        ] + [replacement]
+                    snapshot[CONF_FLOORS] = [item.to_dict() for item in floors]
+                    return self._save(snapshot)
+                except vol.Invalid as err:
+                    field = (
+                        CONF_OTA_PASSWORD
+                        if str(err) == "invalid_ota_password"
+                        else CONF_FLOOR_ID
+                    )
+                    errors[field] = str(err)
         discovered = self.hass.data.get(DOMAIN, {}).get("discovered", ())
         placeholders = {
             "floors": ", ".join(item.floor_id for item in floors) or "none",
@@ -314,15 +329,16 @@ class HomeVentilationOptionsFlow(OptionsFlow):
     ) -> dict[str, Any]:
         """Save integration-wide offline, repository, and source selection."""
         errors: dict[str, str] = {}
-        snapshot = self._snapshot()
-        if user_input is not None:
-            try:
-                parse_repository_url(user_input[CONF_REPOSITORY_URL])
-            except ValueError:
-                errors[CONF_REPOSITORY_URL] = "invalid_repository_url"
-            else:
-                snapshot.update(user_input)
-                return self._save(snapshot)
+        async with self._snapshot_lock():
+            snapshot = self._snapshot()
+            if user_input is not None:
+                try:
+                    parse_repository_url(user_input[CONF_REPOSITORY_URL])
+                except ValueError:
+                    errors[CONF_REPOSITORY_URL] = "invalid_repository_url"
+                else:
+                    snapshot.update(user_input)
+                    return self._save(snapshot)
         return self.async_show_form(
             step_id="settings",
             data_schema=_settings_schema(snapshot),
@@ -334,45 +350,46 @@ class HomeVentilationOptionsFlow(OptionsFlow):
     ) -> dict[str, Any]:
         """Validate an uploaded image before replacing the known-good image."""
         errors: dict[str, str] = {}
-        snapshot = self._snapshot()
-        if user_input is not None:
-            previous_identity = snapshot.get(CONF_MANUAL_IMAGE_IDENTITY)
-            previous_generation = (
-                previous_identity.get("generation", 0)
-                if isinstance(previous_identity, dict)
-                else 0
-            )
-            if isinstance(previous_generation, bool) or not isinstance(
-                previous_generation, int
-            ):
-                previous_generation = 0
-            try:
-                parse_version(user_input[CONF_VERSION])
-                if not valid_sha256(user_input[CONF_SHA256]):
-                    raise ValueError("Invalid SHA-256")
-                store = ImageStore(
-                    self.hass, Path(self.hass.config.path("home_ventilation"))
+        async with self._snapshot_lock():
+            snapshot = self._snapshot()
+            if user_input is not None:
+                previous_identity = snapshot.get(CONF_MANUAL_IMAGE_IDENTITY)
+                previous_generation = (
+                    previous_identity.get("generation", 0)
+                    if isinstance(previous_identity, dict)
+                    else 0
                 )
-                image = await store.async_consume_upload(
-                    user_input[CONF_FIRMWARE_FILE],
-                    user_input[CONF_VERSION],
-                    user_input[CONF_SHA256],
-                    generation=previous_generation + 1,
-                )
-            except InstallationError as err:
-                errors[CONF_FIRMWARE_FILE] = err.status
-            except (ValueError, KeyError):
-                errors[CONF_VERSION] = STATUS_IMAGE_INVALID
-            except (OSError, RuntimeError):
-                errors[CONF_FIRMWARE_FILE] = STATUS_IMAGE_INVALID
-            else:
-                snapshot[CONF_USE_MANUAL_IMAGE] = user_input[CONF_USE_MANUAL_IMAGE]
-                snapshot[CONF_MANUAL_IMAGE_IDENTITY] = {
-                    "version": image.version,
-                    "sha256": image.sha256,
-                    "generation": image.generation,
-                }
-                return self._save(snapshot)
+                if isinstance(previous_generation, bool) or not isinstance(
+                    previous_generation, int
+                ):
+                    previous_generation = 0
+                try:
+                    parse_version(user_input[CONF_VERSION])
+                    if not valid_sha256(user_input[CONF_SHA256]):
+                        raise ValueError("Invalid SHA-256")
+                    store = ImageStore(
+                        self.hass, Path(self.hass.config.path("home_ventilation"))
+                    )
+                    image = await store.async_consume_upload(
+                        user_input[CONF_FIRMWARE_FILE],
+                        user_input[CONF_VERSION],
+                        user_input[CONF_SHA256],
+                        generation=previous_generation + 1,
+                    )
+                except InstallationError as err:
+                    errors[CONF_FIRMWARE_FILE] = err.status
+                except (ValueError, KeyError):
+                    errors[CONF_VERSION] = STATUS_IMAGE_INVALID
+                except (OSError, RuntimeError):
+                    errors[CONF_FIRMWARE_FILE] = STATUS_IMAGE_INVALID
+                else:
+                    snapshot[CONF_USE_MANUAL_IMAGE] = user_input[CONF_USE_MANUAL_IMAGE]
+                    snapshot[CONF_MANUAL_IMAGE_IDENTITY] = {
+                        "version": image.version,
+                        "sha256": image.sha256,
+                        "generation": image.generation,
+                    }
+                    return self._save(snapshot)
         return self.async_show_form(
             step_id="manual_image",
             data_schema=_manual_schema(snapshot),

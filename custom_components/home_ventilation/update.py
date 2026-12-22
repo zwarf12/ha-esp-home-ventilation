@@ -16,7 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry
+from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, MQTT_DOMAIN, STATUS_VERIFIED
@@ -159,38 +159,78 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Link each entity to its MQTT device, deferring until discovery creates it."""
+    """Link entities initially and restore links after MQTT device recreation."""
     runtime: IntegrationRuntime = hass.data[DOMAIN][entry.entry_id]
     pending = set(runtime.mqtt.runtime)
+    relink_pending: set[str] = set()
+    linked_device_ids: dict[str, str] = {}
+    entities: dict[str, HomeVentilationUpdateEntity] = {}
+    devices = device_registry.async_get(hass)
+    entities_registry = entity_registry.async_get(hass)
 
     @callback
-    def async_add_linked(_event: Any | None = None) -> None:
-        """Add only entities whose scoped MQTT device lookup succeeds."""
-        if not pending:
+    def async_sync_device_links(event: Any | None = None) -> None:
+        """Add deferred entities and relink floors whose device was removed."""
+        if event is not None and event.data["action"] == "remove":
+            removed_id = event.data["device_id"]
+            for floor_id, linked_id in list(linked_device_ids.items()):
+                if linked_id == removed_id:
+                    linked_device_ids.pop(floor_id)
+                    relink_pending.add(floor_id)
+        if not pending and not relink_pending:
             return
-        mqtt_entries = hass.config_entries.async_entries(MQTT_DOMAIN)
-        if len(mqtt_entries) != 1:
-            return
-        mqtt_entry_id = mqtt_entries[0].entry_id
-        registry = device_registry.async_get(hass)
+
+        # HA returns active entries in a stable order. Search every one and use
+        # the first scoped match so ignored/disabled or multiple active MQTT
+        # entries cannot suppress all update entities.
+        mqtt_entries = hass.config_entries.async_entries(
+            MQTT_DOMAIN, include_ignore=False, include_disabled=False
+        )
+
+        def find_device(floor_id: str) -> Any | None:
+            for mqtt_entry in mqtt_entries:
+                device = devices.async_get_device_by_identifier(
+                    (MQTT_DOMAIN, mqtt_object_id(floor_id)), mqtt_entry.entry_id
+                )
+                if device is not None:
+                    return device
+            # Never fall back to identifier-based device creation.
+            return None
+
         for floor_id in sorted(pending):
-            device = registry.async_get_device_by_identifier(
-                (MQTT_DOMAIN, mqtt_object_id(floor_id)), mqtt_entry_id
-            )
+            device = find_device(floor_id)
             if device is None:
-                # Never fall back to identifier-based device creation.
                 continue
             entity = HomeVentilationUpdateEntity(runtime, floor_id)
             # HA stores this device ID during addition; assigning it later is
-            # too late for the entity registry.
+            # too late for the initial entity-registry entry.
             entity.device_entry = device
+            entities[floor_id] = entity
+            linked_device_ids[floor_id] = device.id
             pending.remove(floor_id)
             async_add_entities([entity])
 
-    if pending:
-        entry.async_on_unload(
-            hass.bus.async_listen(
-                device_registry.EVENT_DEVICE_REGISTRY_UPDATED, async_add_linked
-            )
+        for floor_id in sorted(relink_pending):
+            device = find_device(floor_id)
+            if device is None:
+                continue
+            entity = entities[floor_id]
+            entity.device_entry = device
+            entity_id = entity.entity_id
+            if entity_id is None:
+                entity_id = entities_registry.async_get_entity_id(
+                    "update", DOMAIN, entity.unique_id
+                )
+            if entity_id is not None and entities_registry.async_get(entity_id):
+                entities_registry.async_update_entity(entity_id, device_id=device.id)
+            linked_device_ids[floor_id] = device.id
+            relink_pending.remove(floor_id)
+
+    # Keep listening after initial addition so a later delete/recreate can be
+    # repaired; entity registry create events alone never restore device_id.
+    entry.async_on_unload(
+        hass.bus.async_listen(
+            device_registry.EVENT_DEVICE_REGISTRY_UPDATED, async_sync_device_links
         )
-    async_add_linked()
+    )
+    async_sync_device_links()
