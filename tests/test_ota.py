@@ -11,6 +11,7 @@ from fakes import FakeOTADevice
 from custom_components.home_ventilation.const import (
     STATUS_OTA_AUTH_FAILED,
     STATUS_OTA_DEVICE_ERROR,
+    STATUS_OTA_PROTOCOL_ERROR,
     STATUS_OTA_TRANSFER_FAILED,
 )
 from custom_components.home_ventilation.ota import (
@@ -22,12 +23,60 @@ from custom_components.home_ventilation.ota import (
 pytestmark = pytest.mark.loopback
 
 
-def test_progress_parser_bounds_pathological_digit_runs() -> None:
-    """Never fail or allocate without bound on unpunctuated progress digits."""
-    parser = _ReturnStreamParser(1024, None)
+def test_progress_parser_never_invents_ack_progress() -> None:
+    """Coalesced and pathological digits never display false or early 100%."""
+    values: list[int] = []
+    parser = _ReturnStreamParser(1_000_000, values.append)
+    assert not parser.feed(b"1024" * 5)
     assert not parser.feed(b"9" * 5000)
     assert len(parser.pending) <= 18
     assert parser.feed(b"OK")
+    assert values == []
+
+
+def _exception_chain(error: BaseException) -> list[BaseException]:
+    """Traverse both explicit causes and implicit context, without cycles."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    pending = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        chain.append(current)
+        pending.extend(
+            item
+            for item in (current.__cause__, current.__context__)
+            if item is not None
+        )
+    return chain
+
+
+def _assert_no_canary(error: BaseException, canary: str) -> None:
+    for item in _exception_chain(error):
+        assert canary not in repr(item)
+        assert canary not in repr(item.args)
+        object_value = getattr(item, "object", None)
+        if object_value is not None:
+            assert canary not in repr(object_value)
+
+
+def test_codec_failures_are_stable_and_retain_no_secret_material() -> None:
+    """Password and datagram codec errors leave no canary anywhere in the chain."""
+    password_canary = "CANARY-password-\ud800"
+    client = ArduinoOTAClient("192.0.2.2", 8266, password_canary, b"image")
+    with pytest.raises(OtaError) as password_error:
+        client._authentication_response(b"AUTH 0123456789abcdef0123456789abcdef")
+    assert password_error.value.status == STATUS_OTA_PROTOCOL_ERROR
+    _assert_no_canary(password_error.value, "CANARY")
+
+    datagram_canary = "CANARY-datagram"
+    client = ArduinoOTAClient("192.0.2.2", 8266, "password", b"image")
+    with pytest.raises(OtaError) as datagram_error:
+        client._authentication_response(b"\xff" + datagram_canary.encode())
+    assert datagram_error.value.status == STATUS_OTA_PROTOCOL_ERROR
+    _assert_no_canary(datagram_error.value, "CANARY")
 
 
 async def _upload(device: FakeOTADevice, password: str, image: bytes) -> None:
@@ -61,6 +110,36 @@ def test_authenticated_transfer_waits_for_final_ok() -> None:
         assert device.final_ok_sent
         assert device.eof_after_final_ok
         assert not device.eof_before_final_ok
+
+    asyncio.run(run())
+
+
+def test_display_progress_uses_transmitted_offsets_and_stops_at_99() -> None:
+    """Report monotonic host byte progress; verification alone later reports 100."""
+
+    async def run() -> None:
+        image = b"x" * 4096
+        device = FakeOTADevice("test-password")
+        await device.async_start()
+        values: list[int] = []
+        try:
+            client = ArduinoOTAClient(
+                "127.0.0.1",
+                device.port,
+                "test-password",
+                image,
+                values.append,
+                udp_timeout=1,
+                accept_timeout=1,
+                transfer_timeout=3,
+            )
+            await client.async_upload()
+            await device.async_wait()
+        finally:
+            await device.async_stop()
+        assert values == [25, 50, 75, 99]
+        assert values == sorted(values)
+        assert 100 not in values
 
     asyncio.run(run())
 

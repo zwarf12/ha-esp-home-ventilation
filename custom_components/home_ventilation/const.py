@@ -18,6 +18,7 @@ CONF_HOST_OVERRIDE: Final = "host_override"
 CONF_OFFLINE: Final = "offline"
 CONF_REPOSITORY_URL: Final = "repository_url"
 CONF_USE_MANUAL_IMAGE: Final = "use_manual_image"
+CONF_MANUAL_IMAGE_IDENTITY: Final = "manual_image_identity"
 CONF_FIRMWARE_FILE: Final = "firmware_file"
 CONF_VERSION: Final = "version"
 CONF_SHA256: Final = "sha256"
@@ -69,6 +70,7 @@ STATUS_OTA_ENDPOINT_UNKNOWN: Final = "ota_endpoint_unknown"
 STATUS_VERSION_NOT_NEWER: Final = "version_not_newer"
 STATUS_VERSION_UNKNOWN: Final = "version_unknown"
 STATUS_IMAGE_INVALID: Final = "image_invalid"
+STATUS_IMAGE_CHANGED: Final = "image_changed"
 STATUS_CHECKSUM_MISMATCH: Final = "checksum_mismatch"
 STATUS_IMAGE_TOO_LARGE: Final = "image_too_large"
 STATUS_OTA_AUTH_FAILED: Final = "ota_auth_failed"
@@ -90,6 +92,7 @@ ERROR_KEYS: Final = (
     STATUS_VERSION_NOT_NEWER,
     STATUS_VERSION_UNKNOWN,
     STATUS_IMAGE_INVALID,
+    STATUS_IMAGE_CHANGED,
     STATUS_CHECKSUM_MISMATCH,
     STATUS_IMAGE_TOO_LARGE,
     STATUS_OTA_AUTH_FAILED,

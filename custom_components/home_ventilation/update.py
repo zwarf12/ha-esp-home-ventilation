@@ -14,12 +14,13 @@ from homeassistant.components.update import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, STATUS_VERIFIED
-from .models import InstallationError, device_info_for_floor, mqtt_object_id
+from .const import DOMAIN, MQTT_DOMAIN, STATUS_VERIFIED
+from .models import InstallationError, mqtt_object_id
 from .version import is_newer, parse_version
 
 if TYPE_CHECKING:
@@ -43,7 +44,7 @@ class HomeVentilationUpdateEntity(UpdateEntity):
         self.runtime = runtime
         self.floor_id = floor_id
         self._attr_unique_id = f"{mqtt_object_id(floor_id)}_firmware_update"
-        self._attr_device_info = device_info_for_floor(floor_id)
+        # device_entry is assigned by platform setup before entity addition.
         self._attr_in_progress = False
         self._attr_update_percentage: int | None = None
         self._status: str | None = None
@@ -158,11 +159,38 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Create exactly one update entity per configured floor."""
+    """Link each entity to its MQTT device, deferring until discovery creates it."""
     runtime: IntegrationRuntime = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(
-        [
-            HomeVentilationUpdateEntity(runtime, floor_id)
-            for floor_id in sorted(runtime.mqtt.runtime)
-        ]
-    )
+    pending = set(runtime.mqtt.runtime)
+
+    @callback
+    def async_add_linked(_event: Any | None = None) -> None:
+        """Add only entities whose scoped MQTT device lookup succeeds."""
+        if not pending:
+            return
+        mqtt_entries = hass.config_entries.async_entries(MQTT_DOMAIN)
+        if len(mqtt_entries) != 1:
+            return
+        mqtt_entry_id = mqtt_entries[0].entry_id
+        registry = device_registry.async_get(hass)
+        for floor_id in sorted(pending):
+            device = registry.async_get_device_by_identifier(
+                (MQTT_DOMAIN, mqtt_object_id(floor_id)), mqtt_entry_id
+            )
+            if device is None:
+                # Never fall back to identifier-based device creation.
+                continue
+            entity = HomeVentilationUpdateEntity(runtime, floor_id)
+            # HA stores this device ID during addition; assigning it later is
+            # too late for the entity registry.
+            entity.device_entry = device
+            pending.remove(floor_id)
+            async_add_entities([entity])
+
+    if pending:
+        entry.async_on_unload(
+            hass.bus.async_listen(
+                device_registry.EVENT_DEVICE_REGISTRY_UPDATED, async_add_linked
+            )
+        )
+    async_add_linked()

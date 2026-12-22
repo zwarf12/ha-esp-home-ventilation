@@ -25,6 +25,7 @@ from .const import (
     CONF_FLOOR_ID,
     CONF_FLOORS,
     CONF_HOST_OVERRIDE,
+    CONF_MANUAL_IMAGE_IDENTITY,
     CONF_OFFLINE,
     CONF_OTA_PASSWORD,
     CONF_REMOVE_FLOOR,
@@ -54,8 +55,23 @@ def validate_floor_id(value: str) -> str:
 
 
 def validate_password(value: str, *, allow_blank: bool = False) -> str:
-    """Validate an OTA password without transforming its raw value."""
-    if (not value and not allow_blank) or len(value) > 64:
+    """Validate the firmware's UTF-8 byte length and serial character rules."""
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        encoded = None
+    has_forbidden_control = any(
+        (ord(character) < 0x20 and character != "\t") or ord(character) == 0x7F
+        for character in value
+    )
+    if (
+        encoded is None
+        or not 1 <= len(encoded) <= 64
+        and not (allow_blank and not encoded)
+        or has_forbidden_control
+    ):
+        # Raise outside the codec handler so its secret-bearing exception is not
+        # retained as context on the validation error.
         raise vol.Invalid("invalid_ota_password")
     return value
 
@@ -68,20 +84,30 @@ def validate_optional_name(value: str) -> str:
 
 
 def validate_host(value: str) -> str:
-    """Validate an optional DNS name or IPv4 override, without a port."""
+    """Validate an optional DNS name or strict IPv4 override, without a port."""
     if not value:
         return value
     if len(value) > 253 or not _HOST_RE.fullmatch(value):
         raise vol.Invalid("invalid_host_override")
+    labels = value.split(".")
+    if any(
+        not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+        for label in labels
+    ):
+        raise vol.Invalid("invalid_host_override")
     try:
         ipaddress.IPv4Address(value)
     except ValueError:
-        labels = value.split(".")
-        if any(
-            len(label) > 63 or label.startswith("-") or label.endswith("-")
-            for label in labels
-        ):
-            raise vol.Invalid("invalid_host_override") from None
+        address = None
+    else:
+        address = value
+    if address is not None:
+        return value
+    if "." in value and all(
+        character.isdigit() or character == "." for character in value
+    ):
+        # Dotted-numeric input is an IP literal, never a DNS fallback candidate.
+        raise vol.Invalid("invalid_host_override")
     return value
 
 
@@ -310,6 +336,16 @@ class HomeVentilationOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         snapshot = self._snapshot()
         if user_input is not None:
+            previous_identity = snapshot.get(CONF_MANUAL_IMAGE_IDENTITY)
+            previous_generation = (
+                previous_identity.get("generation", 0)
+                if isinstance(previous_identity, dict)
+                else 0
+            )
+            if isinstance(previous_generation, bool) or not isinstance(
+                previous_generation, int
+            ):
+                previous_generation = 0
             try:
                 parse_version(user_input[CONF_VERSION])
                 if not valid_sha256(user_input[CONF_SHA256]):
@@ -317,10 +353,11 @@ class HomeVentilationOptionsFlow(OptionsFlow):
                 store = ImageStore(
                     self.hass, Path(self.hass.config.path("home_ventilation"))
                 )
-                await store.async_consume_upload(
+                image = await store.async_consume_upload(
                     user_input[CONF_FIRMWARE_FILE],
                     user_input[CONF_VERSION],
                     user_input[CONF_SHA256],
+                    generation=previous_generation + 1,
                 )
             except InstallationError as err:
                 errors[CONF_FIRMWARE_FILE] = err.status
@@ -330,6 +367,11 @@ class HomeVentilationOptionsFlow(OptionsFlow):
                 errors[CONF_FIRMWARE_FILE] = STATUS_IMAGE_INVALID
             else:
                 snapshot[CONF_USE_MANUAL_IMAGE] = user_input[CONF_USE_MANUAL_IMAGE]
+                snapshot[CONF_MANUAL_IMAGE_IDENTITY] = {
+                    "version": image.version,
+                    "sha256": image.sha256,
+                    "generation": image.generation,
+                }
                 return self._save(snapshot)
         return self.async_show_form(
             step_id="manual_image",

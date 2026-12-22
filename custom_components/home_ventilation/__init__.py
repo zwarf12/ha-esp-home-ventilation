@@ -22,6 +22,7 @@ import voluptuous as vol
 from .config_flow import validate_floor_id, validate_host, validate_password
 from .const import (
     CONF_FLOORS,
+    CONF_MANUAL_IMAGE_IDENTITY,
     CONF_OFFLINE,
     CONF_REPOSITORY_URL,
     CONF_USE_MANUAL_IMAGE,
@@ -29,15 +30,14 @@ from .const import (
     DEFAULT_REPOSITORY_URL,
     DOMAIN,
     STATUS_DEFERRED_OFFLINE,
+    STATUS_IMAGE_CHANGED,
     STATUS_IMAGE_INVALID,
     STATUS_OFFLINE,
     STATUS_OTA_ENDPOINT_UNKNOWN,
-    STATUS_VERIFICATION_TIMEOUT,
-    STATUS_VERIFICATION_VERSION_MISMATCH,
     STATUS_VERSION_NOT_NEWER,
     STATUS_VERSION_UNKNOWN,
 )
-from .images import ImageStore
+from .images import ImageStore, valid_sha256
 from .models import (
     FirmwareImage,
     FloorConfig,
@@ -51,6 +51,21 @@ from .repository import GitHubRepository, RepositoryPoller, parse_repository_url
 from .version import is_newer, parse_version
 
 PLATFORMS: list[Platform] = [Platform.UPDATE]
+
+
+def _image_identity(image: FirmwareImage) -> tuple[str, str, int | None]:
+    """Return the complete offered manual-image identity."""
+    return image.version, image.sha256, image.generation
+
+
+def _snapshot_image_identity(
+    snapshot: dict[str, Any],
+) -> tuple[str, str, int | None] | None:
+    """Return a saved manual-image identity, if this snapshot has one."""
+    identity = snapshot.get(CONF_MANUAL_IMAGE_IDENTITY)
+    if not isinstance(identity, dict):
+        return None
+    return identity["version"], identity["sha256"], identity["generation"]
 
 
 def _validated_snapshot(data: dict[str, Any]) -> dict[str, Any]:
@@ -82,6 +97,20 @@ def _validated_snapshot(data: dict[str, Any]) -> dict[str, Any]:
             raise TypeError("Invalid offline flag")
         if not isinstance(snapshot.get(CONF_USE_MANUAL_IMAGE, False), bool):
             raise TypeError("Invalid manual-image flag")
+        identity = snapshot.get(CONF_MANUAL_IMAGE_IDENTITY)
+        if identity is not None:
+            if not isinstance(identity, dict):
+                raise TypeError("Invalid manual-image identity")
+            parse_version(identity["version"])
+            if not valid_sha256(identity["sha256"]):
+                raise ValueError("Invalid manual-image digest")
+            generation = identity["generation"]
+            if (
+                isinstance(generation, bool)
+                or not isinstance(generation, int)
+                or generation < 1
+            ):
+                raise TypeError("Invalid manual-image generation")
     except (KeyError, TypeError, ValueError, vol.Invalid) as err:
         raise ConfigEntryError("Invalid Home Ventilation configuration") from err
     snapshot[CONF_FLOORS] = [floor.to_dict() for floor in floors]
@@ -187,12 +216,41 @@ class IntegrationRuntime:
 
     async def _async_reload_manual_image(self) -> None:
         try:
-            self._manual_image = await self.image_store.async_load()
+            image = await self.image_store.async_load()
+            saved_identity = _snapshot_image_identity(self.snapshot)
+            if (
+                image is not None
+                and saved_identity is not None
+                and _image_identity(image) != saved_identity
+            ):
+                raise InstallationError(STATUS_IMAGE_CHANGED)
+            self._manual_image = image
             self._manual_error = None
         except InstallationError as err:
             self._manual_image = None
             self._manual_error = err.status
         self._notify_entities()
+
+    def _require_manual_identity(
+        self, offered_identity: tuple[str, str, int | None]
+    ) -> FirmwareImage:
+        """Fail if the offered, loaded, and saved manual identities diverge."""
+        if self._manual_error is not None:
+            raise InstallationError(self._manual_error)
+        image = self._manual_image
+        if image is None:
+            raise InstallationError(STATUS_IMAGE_INVALID)
+        saved_identity = _snapshot_image_identity(self.snapshot)
+        offered = self.offered_image
+        if (
+            _image_identity(image) != offered_identity
+            or offered is None
+            or offered.source != "manual"
+            or _image_identity(offered) != offered_identity
+            or (saved_identity is not None and saved_identity != offered_identity)
+        ):
+            raise InstallationError(STATUS_IMAGE_CHANGED)
+        return image
 
     async def async_stop(self) -> None:
         """Cancel tasks, close transports, and unsubscribe everything."""
@@ -224,15 +282,6 @@ class IntegrationRuntime:
                 return await self._async_install_locked(
                     floor_id, requested_version, progress
                 )
-        except InstallationError as err:
-            if err.status in {
-                STATUS_OFFLINE,
-                STATUS_DEFERRED_OFFLINE,
-                STATUS_VERIFICATION_TIMEOUT,
-                STATUS_VERIFICATION_VERSION_MISMATCH,
-            } or err.status.startswith("ota_"):
-                self.mqtt.mark_endpoint_stale(floor_id)
-            raise
         finally:
             if task is not None:
                 self._install_tasks.discard(task)
@@ -249,12 +298,15 @@ class IntegrationRuntime:
         if current is None:
             raise InstallationError(STATUS_OTA_ENDPOINT_UNKNOWN)
 
+        offered_identity: tuple[str, str, int | None] | None = None
         if self.snapshot[CONF_USE_MANUAL_IMAGE]:
-            # Every install reloads and rehashes; invalid manual state fails closed.
+            # Capture what the entity offered before any reload or probe can run.
+            offered = self.offered_image
+            if offered is None:
+                raise InstallationError(STATUS_IMAGE_INVALID)
+            offered_identity = _image_identity(offered)
             await self._async_reload_manual_image()
-            if self._manual_error is not None:
-                raise InstallationError(self._manual_error)
-            image = self._manual_image
+            image = self._require_manual_identity(offered_identity)
         else:
             candidate = self._repository_candidate
             image = candidate.image if candidate is not None else None
@@ -263,9 +315,20 @@ class IntegrationRuntime:
         if requested_version is not None and requested_version != image.version:
             raise InstallationError(STATUS_VERSION_NOT_NEWER)
 
-        previous = current.node
-        if previous is None:
-            raise InstallationError(STATUS_VERSION_UNKNOWN)
+        # These are new subscriptions, never the cached mode/online values.
+        await self.mqtt.async_probe_install_state(floor_id)
+        if offered_identity is not None:
+            # Rehash again after probes; a replacement must match the offer or
+            # fail closed rather than pairing an old offer with new bytes.
+            await self._async_reload_manual_image()
+            image = self._require_manual_identity(offered_identity)
+        data = await self.image_store.async_read_verified(image)
+
+        # Take the node snapshot as late as possible. This both rechecks the
+        # version/endpoint and clears staleness on an explicit user retry.
+        previous = await self.mqtt.async_probe_node(floor_id)
+        fresh = self.mqtt.runtime.get(floor_id)
+        config = fresh.config if fresh is not None else current.config
         try:
             parse_version(previous.sw_version)
             if not is_newer(image.version, previous.sw_version):
@@ -273,30 +336,27 @@ class IntegrationRuntime:
         except ValueError as err:
             raise InstallationError(STATUS_VERSION_UNKNOWN) from err
 
-        if current.endpoint_stale and not current.config.host_override:
-            raise InstallationError(STATUS_OTA_ENDPOINT_UNKNOWN)
-        if current.node is not None and not current.endpoint_stale:
-            host = current.node.ip
-            port = current.node.ota_port
-        elif current.config.host_override:
-            host = current.config.host_override
+        if config.host_override:
+            # An explicit override always wins over MQTT-derived addressing.
+            host = config.host_override
             port = DEFAULT_OTA_PORT
         else:
-            raise InstallationError(STATUS_OTA_ENDPOINT_UNKNOWN)
-
-        # These are new subscriptions, never the cached mode/online values.
-        await self.mqtt.async_probe_install_state(floor_id)
-        # Reverify size and SHA-256 after probes and immediately before the push.
-        data = await self.image_store.async_read_verified(image)
+            host = previous.ip
+            port = previous.ota_port
+        if offered_identity is not None:
+            image = self._require_manual_identity(offered_identity)
         client = ArduinoOTAClient(
             host,
             port,
-            current.config.ota_password,
+            config.ota_password,
             data,
             progress,
         )
-        await client.async_upload()
-        await self.mqtt.async_wait_for_version(floor_id, image.version, previous)
+        # async_wait_for_version subscribes before invoking this one push.
+        await self.mqtt.async_wait_for_version(
+            floor_id, image.version, previous, push=client.async_upload
+        )
+        progress(100)
         return InstallResult(floor_id=floor_id, version=image.version)
 
 

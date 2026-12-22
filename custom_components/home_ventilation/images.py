@@ -9,6 +9,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ from .models import FirmwareImage, InstallationError
 from .version import parse_version
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# All stores share one writer lock, including stores created by separate flows.
+_IMAGE_WRITER_LOCK = threading.Lock()
 
 
 def valid_sha256(value: object) -> bool:
@@ -80,10 +83,17 @@ class ImageStore:
                 raise TypeError("Invalid size")
             original_filename = metadata["original_filename"]
             uploaded_at = metadata["uploaded_at"]
+            generation = metadata.get("generation")
             if not isinstance(original_filename, str) or not original_filename:
                 raise TypeError("Invalid original filename")
             if not isinstance(uploaded_at, str):
                 raise TypeError("Invalid upload timestamp")
+            if generation is not None and (
+                isinstance(generation, bool)
+                or not isinstance(generation, int)
+                or generation < 1
+            ):
+                raise TypeError("Invalid upload generation")
             uploaded = datetime.fromisoformat(uploaded_at)
             if uploaded.tzinfo is None or uploaded.utcoffset() != timedelta(0):
                 raise ValueError("Upload timestamp must be UTC")
@@ -97,6 +107,7 @@ class ImageStore:
                 path=self.image_path,
                 original_filename=original_filename,
                 uploaded_at=uploaded_at,
+                generation=generation,
             )
         except InstallationError:
             raise
@@ -123,19 +134,42 @@ class ImageStore:
         version: str,
         expected_sha256: str,
         use_manual_image: bool = True,
+        *,
+        generation: int | None = None,
     ) -> FirmwareImage:
         """Consume a FileSelector UUID and atomically install a valid image.
 
         The complete context manager, including cleanup, runs in one executor job.
-        Validation finishes before either destination file is replaced.
+        Validation finishes before either destination file is replaced. A process-
+        wide writer lock serializes every store instance and upload generation.
         """
         del use_manual_image  # Selection is stored in the entry, not image metadata.
         return await self.hass.async_add_executor_job(
-            self._consume_upload_sync, file_id, version, expected_sha256
+            self._consume_upload_sync,
+            file_id,
+            version,
+            expected_sha256,
+            generation,
         )
 
     def _consume_upload_sync(
-        self, file_id: str, version: str, expected_sha256: str
+        self,
+        file_id: str,
+        version: str,
+        expected_sha256: str,
+        generation: int | None,
+    ) -> FirmwareImage:
+        with _IMAGE_WRITER_LOCK:
+            return self._consume_upload_sync_locked(
+                file_id, version, expected_sha256, generation
+            )
+
+    def _consume_upload_sync_locked(
+        self,
+        file_id: str,
+        version: str,
+        expected_sha256: str,
+        generation: int | None,
     ) -> FirmwareImage:
         try:
             parse_version(version)
@@ -154,6 +188,32 @@ class ImageStore:
         except (OSError, ValueError, KeyError) as err:
             raise InstallationError(STATUS_IMAGE_INVALID) from err
 
+        if generation is not None and (
+            isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation < 1
+        ):
+            raise InstallationError(STATUS_IMAGE_INVALID)
+        try:
+            previous_metadata = json.loads(
+                self.metadata_path.read_text(encoding="utf-8")
+            )
+            previous_generation = previous_metadata.get("generation", 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            previous_generation = 0
+        if (
+            isinstance(previous_generation, bool)
+            or not isinstance(previous_generation, int)
+            or previous_generation < 0
+        ):
+            previous_generation = 0
+        # Allocate under the shared writer lock. The requested value is a
+        # minimum from the entry snapshot; disk state breaks concurrent ties.
+        next_generation = previous_generation + 1
+        generation = (
+            next_generation if generation is None else max(generation, next_generation)
+        )
+
         uploaded_at = datetime.now(UTC).isoformat()
         metadata: dict[str, Any] = {
             "version": version,
@@ -162,6 +222,7 @@ class ImageStore:
             "source": "manual",
             "original_filename": original_filename,
             "uploaded_at": uploaded_at,
+            "generation": generation,
         }
         self.base_path.mkdir(parents=True, exist_ok=True)
         binary_temp: Path | None = None
@@ -189,9 +250,17 @@ class ImageStore:
                 os.fsync(handle.fileno())
             os.replace(binary_temp, self.image_path)
             binary_temp = None
-            # Metadata is deliberately replaced last; a crash therefore fails closed.
+            # Metadata is deliberately replaced last and fails closed. A crash
+            # between the renames can invalidate the pair and require re-upload.
             os.replace(metadata_temp, self.metadata_path)
             metadata_temp = None
+            directory_fd = os.open(
+                self.base_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         except OSError as err:
             raise InstallationError(STATUS_IMAGE_INVALID) from err
         finally:
@@ -207,4 +276,5 @@ class ImageStore:
             path=self.image_path,
             original_filename=original_filename,
             uploaded_at=uploaded_at,
+            generation=generation,
         )

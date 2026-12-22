@@ -35,17 +35,38 @@ def test_floor_and_host_validators() -> None:
     assert validate_floor_id("ground-floor2") == "ground-floor2"
     assert validate_password("x") == "x"
     assert validate_password("p" * 64) == "p" * 64
+    assert validate_password("é" * 32) == "é" * 32  # Exactly 64 UTF-8 bytes.
+    assert validate_password("a\tb") == "a\tb"
     assert validate_host("192.0.2.10") == "192.0.2.10"
     assert validate_host("ha.local") == "ha.local"
+    assert validate_host("host.123") == "host.123"
     for value in ("", "Ground", "a--b", "-abc", "a" * 33):
         with pytest.raises(vol.Invalid):
             validate_floor_id(value)
-    for value in ("", "p" * 65):
+    for value in ("", "p" * 65, "é" * 64, "a\x00b", "a\nb", "a\x7fb"):
         with pytest.raises(vol.Invalid):
             validate_password(value)
-    for value in ("bad host", "host:8266", "-bad.example"):
+    for value in (
+        "bad host",
+        "host:8266",
+        "-bad.example",
+        "a..b",
+        "1.2.3.999",
+        "256.1.1.1",
+    ):
         with pytest.raises(vol.Invalid):
             validate_host(value)
+
+
+def test_surrogate_password_rejection_retains_no_codec_exception() -> None:
+    """Reject an unpaired surrogate without chaining its secret-bearing error."""
+    canary = "CANARY-password-\ud800"
+    with pytest.raises(vol.Invalid) as caught:
+        validate_password(canary)
+    error = caught.value
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert "CANARY" not in repr(error.args)
 
 
 def test_initial_schema_requires_password() -> None:

@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from homeassistant.components.mqtt import async_subscribe
@@ -28,7 +28,6 @@ from .const import (
     STATUS_OFFLINE,
     STATUS_PROBE_TIMEOUT,
     STATUS_VERIFICATION_TIMEOUT,
-    STATUS_VERIFICATION_VERSION_MISMATCH,
     VERSION_VERIFY_TIMEOUT_SECONDS,
 )
 from .models import FloorConfig, FloorRuntime, InstallationError, NodeState
@@ -224,15 +223,25 @@ class MqttFloorManager:
             raise InstallationError(STATUS_DEFERRED_OFFLINE)
 
     async def async_wait_for_version(
-        self, floor_id: str, target: str, previous: NodeState
+        self,
+        floor_id: str,
+        target: str,
+        previous: NodeState,
+        push: Callable[[], Awaitable[None]] | None = None,
     ) -> NodeState:
-        """Wait for a changed node message reporting the target version."""
+        """Subscribe before an optional push, then await a live target node.
+
+        Retained replays establish context only; they can never complete the
+        verification. Wrong-version live messages are ignored while the window
+        remains open so a later target publication can still verify the flash.
+        """
         loop = asyncio.get_running_loop()
         future: asyncio.Future[NodeState] = loop.create_future()
         topic = f"{MQTT_TOPIC_PREFIX}/{floor_id}/{MQTT_STATE_NODE}"
+        accept_live = push is None
 
         def received(message: Any) -> None:
-            if future.done():
+            if future.done() or not accept_live or getattr(message, "retain", False):
                 return
             try:
                 payload = json.loads(_payload_text(message.payload))
@@ -241,10 +250,7 @@ class MqttFloorManager:
                 node = NodeState.from_payload(floor_id, payload)
             except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
                 return
-            # The first retained message can be the pre-flash node; it is not new.
-            if node == previous:
-                return
-            if not future.done():
+            if node != previous and node.sw_version == target:
                 future.set_result(node)
 
         try:
@@ -254,28 +260,44 @@ class MqttFloorManager:
         except HomeAssistantError as err:
             raise InstallationError(STATUS_OFFLINE) from err
         try:
-            node = await asyncio.wait_for(future, VERSION_VERIFY_TIMEOUT_SECONDS)
+            # The subscription and its retained baseline exist before the push.
+            if push is not None:
+                await push()
+                # Even a live target received during the transfer is pre-flash
+                # from the verification state machine's perspective.
+                accept_live = True
+            return await asyncio.wait_for(future, VERSION_VERIFY_TIMEOUT_SECONDS)
         except TimeoutError as err:
             raise InstallationError(STATUS_VERIFICATION_TIMEOUT) from err
         finally:
             unsubscribe()
-        if node.sw_version != target:
-            raise InstallationError(STATUS_VERIFICATION_VERSION_MISMATCH)
-        return node
 
     async def async_probe_node(self, floor_id: str) -> NodeState:
-        """Take a fresh node probe for callers that need current addressing."""
+        """Take a fresh node probe and validate it as the new install baseline."""
         topic = f"{MQTT_TOPIC_PREFIX}/{floor_id}/{MQTT_STATE_NODE}"
         try:
             payload = await self.async_probe_retained(topic)
             decoded = json.loads(payload)
             if not isinstance(decoded, dict):
                 raise TypeError("Invalid node")
-            return NodeState.from_payload(floor_id, decoded)
+            node = NodeState.from_payload(floor_id, decoded)
         except TimeoutError as err:
             raise InstallationError(STATUS_PROBE_TIMEOUT) from err
         except (ValueError, TypeError, json.JSONDecodeError) as err:
             raise InstallationError(STATUS_PROBE_TIMEOUT) from err
+        current = self._runtime.get(floor_id)
+        if current is not None:
+            # A successful explicit retry probe proves current addressing and
+            # clears staleness before any endpoint decision is made.
+            self._runtime[floor_id] = FloorRuntime(
+                config=current.config,
+                node=node,
+                mode=current.mode,
+                online=current.online,
+                endpoint_stale=False,
+            )
+            self._on_change(floor_id)
+        return node
 
     def log_discovered(self) -> None:
         """Emit non-sensitive discovery metadata for diagnostics."""

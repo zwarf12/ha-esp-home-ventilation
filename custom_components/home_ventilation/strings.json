@@ -14,7 +14,7 @@
     },
     "error": {
       "invalid_floor_id": "Use 1–32 lowercase letters, digits, or single hyphens.",
-      "invalid_ota_password": "The OTA password must contain 1–64 characters.",
+      "invalid_ota_password": "The OTA password must be 1–64 UTF-8 bytes and contain no unsupported control characters.",
       "invalid_display_name": "The display name must not exceed 64 characters.",
       "invalid_host_override": "Enter a valid host name or IPv4 address without a port.",
       "image_invalid": "The configuration is invalid."
@@ -66,7 +66,7 @@
     },
     "error": {
       "invalid_floor_id": "Use 1–32 lowercase letters, digits, or single hyphens.",
-      "invalid_ota_password": "The OTA password must contain 1–64 characters.",
+      "invalid_ota_password": "The OTA password must be 1–64 UTF-8 bytes and contain no unsupported control characters.",
       "invalid_display_name": "The display name must not exceed 64 characters.",
       "invalid_host_override": "Enter a valid host name or IPv4 address without a port.",
       "invalid_repository_url": "Use an HTTPS github.com/owner/repo URL without extra path components.",
@@ -92,6 +92,7 @@
     "version_not_newer": {"message": "The selected image is not strictly newer for floor {floor_id}."},
     "version_unknown": {"message": "The installed version for floor {floor_id} is unknown or invalid."},
     "image_invalid": {"message": "The selected firmware image or metadata is invalid."},
+    "image_changed": {"message": "The manual firmware image changed after it was offered; review the new offer and retry."},
     "checksum_mismatch": {"message": "The firmware SHA-256 verification failed."},
     "image_too_large": {"message": "The firmware image is empty or exceeds 1043456 bytes."},
     "ota_auth_failed": {"message": "The device rejected OTA authentication for floor {floor_id}."},

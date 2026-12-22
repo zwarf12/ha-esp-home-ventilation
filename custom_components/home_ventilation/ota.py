@@ -58,28 +58,17 @@ class _UDPProtocol(asyncio.DatagramProtocol):
 
 
 class _ReturnStreamParser:
-    """Leniently parse unpunctuated decimal progress and terminal OK."""
+    """Drain ambiguous decimal ACKs and detect errors and terminal OK."""
 
     def __init__(self, image_size: int, progress: Callable[[int], None] | None) -> None:
-        self.image_size = image_size
-        self.progress = progress
+        # ACK counts are deliberately not reconstructed: display progress comes
+        # only from host-side transmitted offsets in ArduinoOTAClient.
+        del image_size, progress
         self.pending = b""
-        self.acknowledged = 0
 
     def _consume_digits(self, digits: bytes) -> None:
-        if not digits:
-            return
-        if any(byte not in _DIGITS for byte in digits):
+        if digits and any(byte not in _DIGITS for byte in digits):
             raise OtaError(STATUS_OTA_PROTOCOL_ERROR)
-        # Counts can be split or coalesced arbitrarily. This is progress only;
-        # no framing or equality assertion is made against transmitted chunks.
-        # Bound integer conversion as well as memory for pathological digit runs.
-        if len(digits) > 18:
-            self.acknowledged = self.image_size
-        else:
-            self.acknowledged = min(self.image_size, self.acknowledged + int(digits))
-        if self.progress is not None:
-            self.progress(self.acknowledged * 100 // self.image_size)
 
     def feed(self, data: bytes) -> bool:
         """Consume bytes and return True only for terminal OK."""
@@ -104,10 +93,8 @@ class _ReturnStreamParser:
             self.pending = combined[split:]
         self._consume_digits(complete)
         if len(self.pending) > 18:
-            self.acknowledged = self.image_size
+            # Bound memory without interpreting a coalesced/split decimal run.
             self.pending = self.pending[-18:]
-            if self.progress is not None:
-                self.progress(100)
         return False
 
 
@@ -148,16 +135,25 @@ class ArduinoOTAClient:
     def _authentication_response(self, reply: bytes) -> bytes:
         try:
             text = reply.decode("ascii")
-        except UnicodeDecodeError as err:
-            raise OtaError(STATUS_OTA_PROTOCOL_ERROR) from err
+        except UnicodeDecodeError:
+            text = None
+        if text is None:
+            # Do not chain a datagram-bearing codec exception into OtaError.
+            raise OtaError(STATUS_OTA_PROTOCOL_ERROR)
         match = _AUTH_RE.fullmatch(text)
         if match is None:
             raise OtaError(STATUS_OTA_PROTOCOL_ERROR)
         nonce = match.group(1)
         cnonce = secrets.token_hex(16)
-        passmd5 = hashlib.md5(
-            self._password.encode("utf-8"), usedforsecurity=False
-        ).hexdigest()
+        try:
+            password_bytes = self._password.encode("utf-8")
+        except UnicodeEncodeError:
+            password_bytes = None
+        if password_bytes is None:
+            # Raise outside the codec handler so no canary-bearing exception is
+            # retained in __context__, __cause__, args, or object attributes.
+            raise OtaError(STATUS_OTA_PROTOCOL_ERROR)
+        passmd5 = hashlib.md5(password_bytes, usedforsecurity=False).hexdigest()
         response = hashlib.md5(
             f"{passmd5}:{nonce}:{cnonce}".encode("ascii"), usedforsecurity=False
         ).hexdigest()
@@ -254,8 +250,16 @@ class ArduinoOTAClient:
                         if reader_task.done():
                             await reader_task
                             raise OtaError(STATUS_OTA_PROTOCOL_ERROR)
-                        writer.write(self._image[offset : offset + OTA_CHUNK_SIZE])
+                        chunk = self._image[offset : offset + OTA_CHUNK_SIZE]
+                        writer.write(chunk)
                         await writer.drain()
+                        if self._progress is not None:
+                            transmitted = offset + len(chunk)
+                            # Byte offsets are authoritative; never display 100
+                            # before post-flash MQTT verification succeeds.
+                            self._progress(
+                                min(99, transmitted * 100 // len(self._image))
+                            )
                     await reader_task
                     terminal_ok = True
             except TimeoutError as err:

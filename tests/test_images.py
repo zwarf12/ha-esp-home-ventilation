@@ -5,11 +5,14 @@
 import asyncio
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
 from fakes import FakeHass, add_upload
 
+import custom_components.home_ventilation.images as images_module
 from custom_components.home_ventilation.const import (
     MAX_FIRMWARE_SIZE,
     STATUS_CHECKSUM_MISMATCH,
@@ -35,6 +38,8 @@ def test_upload_store_load_and_tamper_detection(tmp_path: Path) -> None:
         metadata = json.loads(store.metadata_path.read_text())
         assert metadata["source"] == "manual"
         assert metadata["version"] == "2.0.0"
+        assert metadata["generation"] == 1
+        assert image.generation == 1
         assert not (tmp_path / "uploads" / "upload1").exists()
 
         loaded = await store.async_load()
@@ -97,3 +102,66 @@ def test_size_limits_fail_closed() -> None:
     with pytest.raises(InstallationError) as large:
         verify_image_bytes(b"x" * (MAX_FIRMWARE_SIZE + 1), "2.0.0", digest)
     assert large.value.status == STATUS_IMAGE_TOO_LARGE
+
+
+def test_concurrent_stores_share_writer_lock_and_keep_pair_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serialize distinct store instances and fsync the parent after renames."""
+
+    async def run() -> None:
+        hass = FakeHass(tmp_path)
+        base = tmp_path / "home_ventilation"
+        stores = [ImageStore(hass, base), ImageStore(hass, base)]
+        first = b"first-image"
+        second = b"second-image"
+        add_upload(hass, "first", first, "first.bin")
+        add_upload(hass, "second", second, "second.bin")
+        active = 0
+        maximum_active = 0
+        state_lock = threading.Lock()
+        directory_fsyncs = 0
+        original_consume = ImageStore._consume_upload_sync_locked
+        original_fsync = images_module.os.fsync
+
+        def tracked_consume(self: ImageStore, *args: object) -> object:
+            nonlocal active, maximum_active
+            with state_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            time.sleep(0.02)
+            try:
+                return original_consume(self, *args)
+            finally:
+                with state_lock:
+                    active -= 1
+
+        def tracked_fsync(fd: int) -> None:
+            nonlocal directory_fsyncs
+            original_fsync(fd)
+            if images_module.os.path.isdir(fd):
+                directory_fsyncs += 1
+
+        monkeypatch.setattr(ImageStore, "_consume_upload_sync_locked", tracked_consume)
+        monkeypatch.setattr(images_module.os, "fsync", tracked_fsync)
+        images = await asyncio.gather(
+            stores[0].async_consume_upload(
+                "first", "2.0.0", hashlib.sha256(first).hexdigest(), generation=1
+            ),
+            stores[1].async_consume_upload(
+                "second", "3.0.0", hashlib.sha256(second).hexdigest(), generation=1
+            ),
+        )
+        assert maximum_active == 1
+        assert {image.generation for image in images} == {1, 2}
+        assert directory_fsyncs == 2
+        loaded = await stores[0].async_load()
+        assert loaded is not None
+        metadata = json.loads(stores[0].metadata_path.read_text())
+        assert loaded.generation == metadata["generation"]
+        assert (
+            loaded.sha256
+            == hashlib.sha256(stores[0].image_path.read_bytes()).hexdigest()
+        )
+
+    asyncio.run(run())

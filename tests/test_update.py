@@ -3,26 +3,36 @@
 """Tests for update entity identity, offering, and safe failures."""
 
 import asyncio
+import hashlib
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import FakeEntry, FakeHass
+from fakes import FakeEntry, FakeHass, add_upload
 from homeassistant.exceptions import HomeAssistantError
 
 import custom_components.home_ventilation as integration
 from custom_components.home_ventilation import IntegrationRuntime
+from custom_components.home_ventilation.config_flow import HomeVentilationOptionsFlow
 from custom_components.home_ventilation.const import (
     CONF_FLOORS,
+    CONF_MANUAL_IMAGE_IDENTITY,
     CONF_OFFLINE,
     CONF_REPOSITORY_URL,
     CONF_USE_MANUAL_IMAGE,
     DEFAULT_REPOSITORY_URL,
     DOMAIN,
+    STATUS_IMAGE_CHANGED,
     STATUS_OTA_AUTH_FAILED,
+    STATUS_OTA_PROTOCOL_ERROR,
     STATUS_OTA_TIMEOUT,
+    STATUS_PROBE_TIMEOUT,
+    STATUS_VERIFICATION_VERSION_MISMATCH,
     STATUS_VERIFIED,
+    STATUS_VERSION_NOT_NEWER,
 )
+from custom_components.home_ventilation.images import ImageStore
 from custom_components.home_ventilation.models import (
     FirmwareImage,
     FloorConfig,
@@ -32,7 +42,7 @@ from custom_components.home_ventilation.models import (
     NodeState,
     ReleaseCandidate,
 )
-from custom_components.home_ventilation.ota import OtaError
+from custom_components.home_ventilation.ota import ArduinoOTAClient, OtaError
 from custom_components.home_ventilation.update import HomeVentilationUpdateEntity
 
 
@@ -72,12 +82,13 @@ class FakeRuntime:
         return InstallResult(floor_id, self.offered_image.version)
 
 
-def test_entity_links_to_exact_mqtt_device_tuple() -> None:
-    """Match HA MQTT's namespacing and the firmware object ID exactly."""
+def test_entity_identity_and_offering() -> None:
+    """Leave device creation to scoped platform setup, never entity device_info."""
     runtime = FakeRuntime()
     entity = HomeVentilationUpdateEntity(runtime, "ground")  # type: ignore[arg-type]
     assert entity.unique_id == "homevent_ground_firmware_update"
-    assert entity.device_info["identifiers"] == {("mqtt", "homevent_ground")}
+    assert entity.device_info is None
+    assert entity.device_entry is None
     assert entity.installed_version == "1.0.0"
     assert entity.latest_version == "2.0.0"
     assert entity.supported_features.value == 5
@@ -110,6 +121,45 @@ def test_install_failure_is_translated_and_has_no_secrets() -> None:
     asyncio.run(run())
 
 
+def test_entity_translates_runtime_password_codec_failure() -> None:
+    """Never leak a raw UnicodeEncodeError or its canary through the entity."""
+
+    async def run() -> None:
+        canary = "CANARY-entity-\ud800"
+
+        class EncodingRuntime(FakeRuntime):
+            async def async_install(
+                self, floor_id: str, version: str | None, progress: Any
+            ) -> InstallResult:
+                del floor_id, version, progress
+                client = ArduinoOTAClient("192.0.2.2", 8266, canary, b"image")
+                client._authentication_response(
+                    b"AUTH 0123456789abcdef0123456789abcdef"
+                )
+                raise AssertionError("unreachable")
+
+        entity = HomeVentilationUpdateEntity(EncodingRuntime(), "ground")  # type: ignore[arg-type]
+        with pytest.raises(HomeAssistantError) as caught:
+            await entity.async_install(None, False)
+        assert caught.value.translation_key == STATUS_OTA_PROTOCOL_ERROR
+        pending = [caught.value]
+        seen: set[int] = set()
+        while pending:
+            error = pending.pop()
+            if id(error) in seen:
+                continue
+            seen.add(id(error))
+            assert "CANARY" not in repr(error)
+            assert "CANARY" not in repr(error.args)
+            pending.extend(
+                item
+                for item in (error.__cause__, error.__context__)
+                if item is not None
+            )
+
+    asyncio.run(run())
+
+
 def test_install_success_marks_verified() -> None:
     """Mark verified only after the runtime's post-flash verification returns."""
 
@@ -130,16 +180,43 @@ class FakeInstallMQTT(FakeMQTT):
         super().__init__(runtime)
         self.events = events
         self.stale: list[str] = []
+        self.probe_error: InstallationError | None = None
+        self.verification_error: InstallationError | None = None
 
     async def async_probe_install_state(self, floor_id: str) -> None:
         """Record the two-probe manager boundary."""
         self.events.append("probe")
 
+    async def async_probe_node(self, floor_id: str) -> NodeState:
+        """Return the latest fake node and clear staleness like the real probe."""
+        self.events.append("node_probe")
+        if self.probe_error is not None:
+            raise self.probe_error
+        current = self.runtime[floor_id]
+        assert current.node is not None
+        self.runtime[floor_id] = FloorRuntime(
+            config=current.config,
+            node=current.node,
+            mode=current.mode,
+            online=current.online,
+            endpoint_stale=False,
+        )
+        return current.node
+
     async def async_wait_for_version(
-        self, floor_id: str, target: str, previous: NodeState
+        self,
+        floor_id: str,
+        target: str,
+        previous: NodeState,
+        *,
+        push: Any = None,
     ) -> NodeState:
-        """Record successful post-flash verification."""
+        """Push through the verification boundary, then succeed or fail safely."""
+        if push is not None:
+            await push()
         self.events.append("verify")
+        if self.verification_error is not None:
+            raise self.verification_error
         return NodeState(
             floor_id, target, previous.ip, previous.ota_port, previous.hostname
         )
@@ -210,10 +287,12 @@ def test_runtime_install_sequence_and_no_retry(
 
         monkeypatch.setattr(integration, "ArduinoOTAClient", FakeClient)
         runtime = _install_runtime(events)
-        result = await runtime.async_install("ground", None, lambda value: None)
+        percentages: list[int] = []
+        result = await runtime.async_install("ground", None, percentages.append)
         assert result.status == STATUS_VERIFIED
-        assert events == ["probe", "reverify", "push", "verify"]
+        assert events == ["probe", "reverify", "node_probe", "push", "verify"]
         assert calls == [("192.0.2.2", 8266, 5)]
+        assert percentages == [100]  # Only successful post-flash verification.
 
         events.clear()
         calls.clear()
@@ -222,9 +301,131 @@ def test_runtime_install_sequence_and_no_retry(
         with pytest.raises(InstallationError) as caught:
             await runtime.async_install("ground", None, lambda value: None)
         assert caught.value.status == STATUS_OTA_TIMEOUT
-        assert events == ["probe", "reverify", "push"]
+        assert events == ["probe", "reverify", "node_probe", "push"]
         assert len(calls) == 1
-        assert runtime.mqtt.stale == ["ground"]  # type: ignore[attr-defined]
+        assert runtime.mqtt.stale == []  # type: ignore[attr-defined]
+        assert not runtime.mqtt.runtime["ground"].endpoint_stale
+
+    asyncio.run(run())
+
+
+def test_runtime_uses_fresh_endpoint_and_override_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-install node change supplies the endpoint; override always wins."""
+
+    async def run() -> None:
+        calls: list[tuple[str, int]] = []
+
+        class FakeClient:
+            def __init__(self, host: str, port: int, *args: Any) -> None:
+                calls.append((host, port))
+
+            async def async_upload(self) -> None:
+                return None
+
+        monkeypatch.setattr(integration, "ArduinoOTAClient", FakeClient)
+        runtime = _install_runtime([])
+        original_probe = runtime.mqtt.async_probe_install_state
+
+        async def probe_then_replace(floor_id: str) -> None:
+            await original_probe(floor_id)
+            current = runtime.mqtt.runtime[floor_id]
+            runtime.mqtt.runtime[floor_id] = FloorRuntime(
+                config=current.config,
+                node=NodeState(floor_id, "1.5.0", "192.0.2.99", 9999, "new"),
+            )
+
+        runtime.mqtt.async_probe_install_state = probe_then_replace  # type: ignore[method-assign]
+        await runtime.async_install("ground", None, lambda value: None)
+        assert calls == [("192.0.2.99", 9999)]
+
+        runtime.mqtt.runtime["ground"] = FloorRuntime(
+            config=FloorConfig("ground", "secret", host_override="192.0.2.10"),
+            node=NodeState("ground", "1.0.0", "203.0.113.99", 9999, "node"),
+        )
+        runtime.mqtt.async_probe_install_state = original_probe
+        await runtime.async_install("ground", None, lambda value: None)
+        assert calls[-1] == ("192.0.2.10", 8266)
+
+    asyncio.run(run())
+
+
+def test_runtime_fresh_probe_rechecks_version_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse a downgrade and fail a fresh-probe timeout before any push."""
+
+    async def run() -> None:
+        calls = 0
+
+        class FakeClient:
+            def __init__(self, *args: Any) -> None:
+                nonlocal calls
+                calls += 1
+
+            async def async_upload(self) -> None:
+                return None
+
+        monkeypatch.setattr(integration, "ArduinoOTAClient", FakeClient)
+        runtime = _install_runtime([])
+        current = runtime.mqtt.runtime["ground"]
+        runtime.mqtt.runtime["ground"] = FloorRuntime(
+            config=current.config,
+            node=NodeState("ground", "3.0.0", "192.0.2.99", 9999, "new"),
+        )
+        with pytest.raises(InstallationError) as caught:
+            await runtime.async_install("ground", None, lambda value: None)
+        assert caught.value.status == STATUS_VERSION_NOT_NEWER
+        assert calls == 0
+
+        runtime = _install_runtime([])
+        runtime.mqtt.probe_error = InstallationError(STATUS_PROBE_TIMEOUT)
+        with pytest.raises(InstallationError) as caught:
+            await runtime.async_install("ground", None, lambda value: None)
+        assert caught.value.status == STATUS_PROBE_TIMEOUT
+        assert calls == 0
+
+    asyncio.run(run())
+
+
+def test_transient_failure_retry_and_verification_do_not_poison_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh probe permits immediate retry; verification preserves addressing."""
+
+    async def run() -> None:
+        calls = 0
+
+        class FakeClient:
+            def __init__(self, *args: Any) -> None:
+                pass
+
+            async def async_upload(self) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OtaError(STATUS_OTA_TIMEOUT)
+
+        monkeypatch.setattr(integration, "ArduinoOTAClient", FakeClient)
+        runtime = _install_runtime([])
+        with pytest.raises(InstallationError):
+            await runtime.async_install("ground", None, lambda value: None)
+        current = runtime.mqtt.runtime["ground"]
+        runtime.mqtt.runtime["ground"] = FloorRuntime(
+            config=current.config, node=current.node, endpoint_stale=True
+        )
+        await runtime.async_install("ground", None, lambda value: None)
+        assert calls == 2
+        assert not runtime.mqtt.runtime["ground"].endpoint_stale
+
+        runtime.mqtt.verification_error = InstallationError(
+            STATUS_VERIFICATION_VERSION_MISMATCH
+        )
+        with pytest.raises(InstallationError):
+            await runtime.async_install("ground", None, lambda value: None)
+        assert runtime.mqtt.stale == []
+        assert not runtime.mqtt.runtime["ground"].endpoint_stale
 
     asyncio.run(run())
 
@@ -257,6 +458,113 @@ def test_runtime_serializes_one_floor(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         assert calls == 2
         assert maximum_active == 1
+
+    asyncio.run(run())
+
+
+def test_manual_replace_changes_offer_and_install_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replace while enabled updates the offer; stale offers fail before push."""
+
+    async def run() -> None:
+        entry = FakeEntry(
+            {
+                CONF_FLOORS: [{"floor_id": "ground", "ota_password": "secret"}],
+                CONF_OFFLINE: False,
+                CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+                CONF_USE_MANUAL_IMAGE: False,
+            }
+        )
+        hass = FakeHass(tmp_path, [entry])
+
+        async def upload(file_id: str, data: bytes, version: str) -> None:
+            flow = HomeVentilationOptionsFlow()
+            flow.hass = hass
+            flow.handler = entry.entry_id
+            flow.flow_id = f"options-{file_id}"
+            flow.context = {"source": "options"}
+            add_upload(hass, file_id, data, f"{file_id}.bin")
+            result = await flow.async_step_manual_image(
+                {
+                    "firmware_file": file_id,
+                    "version": version,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "use_manual_image": True,
+                }
+            )
+            assert result["type"].value == "create_entry"
+
+        old = b"old-image"
+        new = b"new-image"
+        await upload("old", old, "2.0.0")
+        first_identity = deepcopy(entry.data[CONF_MANUAL_IMAGE_IDENTITY])
+        runtime = IntegrationRuntime.__new__(IntegrationRuntime)
+        runtime.snapshot = deepcopy(entry.data)
+        runtime.image_store = ImageStore(hass, tmp_path / "home_ventilation")
+        runtime._manual_image = None
+        runtime._manual_error = None
+        runtime._repository_candidate = None
+        runtime._entities = {}
+        runtime._install_locks = {"ground": asyncio.Lock()}
+        runtime._install_tasks = set()
+        node = NodeState("ground", "1.0.0", "192.0.2.2", 8266, "host")
+        runtime.mqtt = FakeMQTT(
+            FloorRuntime(FloorConfig("ground", "secret"), node=node)
+        )  # type: ignore[assignment]
+        await runtime._async_reload_manual_image()
+        entity = HomeVentilationUpdateEntity(runtime, "ground")
+        assert entity.latest_version == "2.0.0"
+
+        before_replace = deepcopy(entry.data)
+        await upload("new", new, "3.0.0")
+        assert entry.data != before_replace
+        assert entry.data[CONF_MANUAL_IMAGE_IDENTITY]["generation"] == 2
+        assert entry.data[CONF_MANUAL_IMAGE_IDENTITY] != first_identity
+        assert len(hass.config_entries.updates) == 2  # One save per upload.
+        runtime.snapshot = deepcopy(entry.data)
+        await runtime._async_reload_manual_image()  # The single entry reload.
+        assert entity.latest_version == "3.0.0"
+
+        events: list[str] = []
+        runtime.mqtt = FakeInstallMQTT(runtime.mqtt.runtime["ground"], events)  # type: ignore[assignment]
+        pushed: list[bytes] = []
+
+        class FakeClient:
+            def __init__(
+                self, host: str, port: int, password: str, data: bytes, progress: Any
+            ) -> None:
+                del host, port, password, progress
+                self.data = data
+
+            async def async_upload(self) -> None:
+                pushed.append(self.data)
+
+        monkeypatch.setattr(integration, "ArduinoOTAClient", FakeClient)
+        result = await runtime.async_install("ground", None, lambda value: None)
+        assert result.version == "3.0.0"
+        assert pushed == [new]
+
+        # Simulate an old offered object surviving a replacement. The install
+        # reload detects the identity mismatch even when requested_version=None.
+        runtime._manual_image = FirmwareImage(
+            "2.0.0",
+            hashlib.sha256(old).hexdigest(),
+            len(old),
+            "manual",
+            path=runtime.image_store.image_path,
+            generation=1,
+        )
+        with pytest.raises(InstallationError) as caught:
+            await runtime.async_install("ground", None, lambda value: None)
+        assert caught.value.status == STATUS_IMAGE_CHANGED
+        assert pushed == [new]
+
+        # Even an identical re-upload advances the generation and snapshot.
+        before_identical = deepcopy(entry.data)
+        await upload("identical", new, "3.0.0")
+        assert entry.data != before_identical
+        assert entry.data[CONF_MANUAL_IMAGE_IDENTITY]["generation"] == 3
 
     asyncio.run(run())
 

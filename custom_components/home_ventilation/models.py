@@ -14,7 +14,6 @@ from .const import (
     CONF_FLOOR_ID,
     CONF_HOST_OVERRIDE,
     CONF_OTA_PASSWORD,
-    MQTT_DOMAIN,
 )
 
 
@@ -78,7 +77,15 @@ class NodeState:
             raise ValueError("Invalid node version")
         if not isinstance(ip, str):
             raise TypeError("Invalid node address")
-        ip = str(ipaddress.IPv4Address(ip))
+        address = ipaddress.IPv4Address(ip)
+        if (
+            address.is_loopback
+            or address.is_unspecified
+            or address.is_multicast
+            or address == ipaddress.IPv4Address("255.255.255.255")
+        ):
+            raise ValueError("Invalid node address scope")
+        ip = str(address)
         if isinstance(port, bool) or not isinstance(port, int):
             raise TypeError("Invalid OTA port type")
         if not 1 <= port <= 65535:
@@ -117,6 +124,7 @@ class FirmwareImage:
     original_filename: str | None = None
     uploaded_at: str | None = None
     release_url: str | None = None
+    generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,14 +158,3 @@ class InstallationError(Exception):
 def mqtt_object_id(floor_id: str) -> str:
     """Return the object identifier used by the firmware."""
     return f"homevent_{floor_id.replace('-', '_')}"
-
-
-def device_info_for_floor(floor_id: str) -> dict[str, Any]:
-    """Link to the device created by HA MQTT discovery.
-
-    HA 2026.12.3 MQTT entity.py device_info_from_specifications namespaces each
-    discovery identifier with the MQTT domain. The firmware publishes the bare
-    object ID, so the exact registry tuple is ("mqtt", mqtt_object_id(floor_id)).
-    """
-    # Identifiers only: do not overwrite the friendlier name supplied by MQTT.
-    return {"identifiers": {(MQTT_DOMAIN, mqtt_object_id(floor_id))}}

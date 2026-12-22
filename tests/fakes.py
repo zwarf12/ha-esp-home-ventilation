@@ -19,10 +19,11 @@ from homeassistant.components.file_upload import FileUploadData
 
 @dataclass
 class FakeMessage:
-    """Minimal HA MQTT receive message."""
+    """Minimal HA MQTT receive message, including HA's delivery retain flag."""
 
     topic: str
     payload: str
+    retain: bool = False
 
 
 @dataclass
@@ -70,14 +71,14 @@ class FakeMqttRegistry:
         subscription = FakeSubscription(topic, msg_callback, qos, encoding or "utf-8")
         self.subscriptions.append(subscription)
         if topic in self.retained:
-            message = FakeMessage(topic, self.retained[topic])
+            message = FakeMessage(topic, self.retained[topic], retain=True)
             asyncio.get_running_loop().call_soon(
                 self._deliver_soon, subscription, message
             )
         else:
             for retained_topic, payload in list(self.retained.items()):
                 if self.matches(topic, retained_topic):
-                    message = FakeMessage(retained_topic, payload)
+                    message = FakeMessage(retained_topic, payload, retain=True)
                     asyncio.get_running_loop().call_soon(
                         self._deliver_soon, subscription, message
                     )
@@ -99,7 +100,7 @@ class FakeMqttRegistry:
     async def async_publish(
         self, topic: str, payload: str, *, retain: bool = True
     ) -> None:
-        """Publish to matching active callbacks and optionally retain."""
+        """Publish live (retain=False on delivery) and optionally store retained."""
         if retain:
             self.retained[topic] = payload
         else:
@@ -224,9 +225,10 @@ def add_upload(hass: FakeHass, file_id: str, data: bytes, filename: str) -> None
     file_dir = temp_dir / file_id
     file_dir.mkdir(parents=True, exist_ok=True)
     (file_dir / filename).write_bytes(data)
-    hass.data["file_upload"] = FileUploadData(
-        temp_dir=temp_dir, files={file_id: filename}
-    )
+    existing = hass.data.get("file_upload")
+    files = dict(existing.files) if isinstance(existing, FileUploadData) else {}
+    files[file_id] = filename
+    hass.data["file_upload"] = FileUploadData(temp_dir=temp_dir, files=files)
 
 
 @dataclass
@@ -305,7 +307,7 @@ class FakeSession:
 def node_payload(
     floor_id: str = "ground",
     version: str = "1.0.0",
-    ip: str = "127.0.0.1",
+    ip: str = "192.0.2.2",
     port: int = 8266,
 ) -> str:
     """Build a valid retained node payload."""
