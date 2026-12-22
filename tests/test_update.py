@@ -4,12 +4,13 @@
 
 import asyncio
 import hashlib
+import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import FakeEntry, FakeHass, add_upload
+from fakes import FakeEntry, FakeHass, add_upload, node_payload
 from homeassistant.exceptions import HomeAssistantError
 
 import custom_components.home_ventilation as integration
@@ -23,6 +24,7 @@ from custom_components.home_ventilation.const import (
     CONF_USE_MANUAL_IMAGE,
     DEFAULT_REPOSITORY_URL,
     DOMAIN,
+    STATUS_CHECKSUM_MISMATCH,
     STATUS_IMAGE_CHANGED,
     STATUS_OTA_AUTH_FAILED,
     STATUS_OTA_PROTOCOL_ERROR,
@@ -63,6 +65,7 @@ class FakeRuntime:
             "2.0.0", "a" * 64, 100, "github", data=b"image"
         )
         self.repository_status = None
+        self.manual_image_error: str | None = None
         self.error: InstallationError | None = None
 
     def async_add_entity(self, entity: Any) -> None:
@@ -174,12 +177,11 @@ def test_install_success_marks_verified() -> None:
 
 
 class FakeInstallMQTT(FakeMQTT):
-    """Record fresh probes, verification, and stale marking in call order."""
+    """Record fresh probes and verification in call order."""
 
     def __init__(self, runtime: FloorRuntime, events: list[str]) -> None:
         super().__init__(runtime)
         self.events = events
-        self.stale: list[str] = []
         self.probe_error: InstallationError | None = None
         self.verification_error: InstallationError | None = None
 
@@ -221,10 +223,6 @@ class FakeInstallMQTT(FakeMQTT):
             floor_id, target, previous.ip, previous.ota_port, previous.hostname
         )
 
-    def mark_endpoint_stale(self, floor_id: str) -> None:
-        """Record fail-closed endpoint invalidation."""
-        self.stale.append(floor_id)
-
 
 class FakeInstallImages:
     """Record the immediate pre-push reverification boundary."""
@@ -259,6 +257,9 @@ def _install_runtime(events: list[str]) -> IntegrationRuntime:
     runtime.image_store = FakeInstallImages(events)  # type: ignore[assignment]
     runtime._install_locks = {"ground": asyncio.Lock()}
     runtime._install_tasks = set()
+    runtime._reload_pending = False
+    runtime._reload_lock = asyncio.Lock()
+    runtime._reload_task = None
     runtime._entities = {}
     return runtime
 
@@ -303,7 +304,6 @@ def test_runtime_install_sequence_and_no_retry(
         assert caught.value.status == STATUS_OTA_TIMEOUT
         assert events == ["probe", "reverify", "node_probe", "push"]
         assert len(calls) == 1
-        assert runtime.mqtt.stale == []  # type: ignore[attr-defined]
         assert not runtime.mqtt.runtime["ground"].endpoint_stale
 
     asyncio.run(run())
@@ -424,7 +424,6 @@ def test_transient_failure_retry_and_verification_do_not_poison_endpoint(
         )
         with pytest.raises(InstallationError):
             await runtime.async_install("ground", None, lambda value: None)
-        assert runtime.mqtt.stale == []
         assert not runtime.mqtt.runtime["ground"].endpoint_stale
 
     asyncio.run(run())
@@ -508,6 +507,9 @@ def test_manual_replace_changes_offer_and_install_identity(
         runtime._entities = {}
         runtime._install_locks = {"ground": asyncio.Lock()}
         runtime._install_tasks = set()
+        runtime._reload_pending = False
+        runtime._reload_lock = asyncio.Lock()
+        runtime._reload_task = None
         node = NodeState("ground", "1.0.0", "192.0.2.2", 8266, "host")
         runtime.mqtt = FakeMQTT(
             FloorRuntime(FloorConfig("ground", "secret"), node=node)
@@ -565,6 +567,74 @@ def test_manual_replace_changes_offer_and_install_identity(
         await upload("identical", new, "3.0.0")
         assert entry.data != before_identical
         assert entry.data[CONF_MANUAL_IMAGE_IDENTITY]["generation"] == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("checksum", STATUS_CHECKSUM_MISMATCH),
+        ("identity", STATUS_IMAGE_CHANGED),
+    ],
+)
+def test_manual_startup_error_is_visible_without_an_offer(
+    failure: str,
+    expected: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expose safe startup load/identity errors and preserve them on install."""
+
+    async def run() -> None:
+        data = b"manual-image"
+        digest = hashlib.sha256(data).hexdigest()
+        entry = FakeEntry(
+            {
+                CONF_FLOORS: [{"floor_id": "ground", "ota_password": "secret"}],
+                CONF_OFFLINE: False,
+                CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+                CONF_USE_MANUAL_IMAGE: True,
+                CONF_MANUAL_IMAGE_IDENTITY: {
+                    "version": "2.0.0",
+                    "sha256": digest,
+                    "generation": 1,
+                },
+            }
+        )
+        hass = FakeHass(tmp_path, [entry])
+        add_upload(hass, "manual", data, "manual.bin")
+        store = ImageStore(hass, tmp_path / "home_ventilation")
+        await store.async_consume_upload("manual", "2.0.0", digest, generation=1)
+        if failure == "checksum":
+            store.image_path.write_bytes(b"corrupt")
+        else:
+            entry.data[CONF_MANUAL_IMAGE_IDENTITY]["sha256"] = "0" * 64
+
+        monkeypatch.setattr(integration, "async_get_clientsession", lambda hass: None)
+        runtime = IntegrationRuntime(hass, entry, deepcopy(entry.data))
+        current = runtime.mqtt.runtime["ground"]
+        runtime.mqtt.runtime["ground"] = FloorRuntime(
+            config=current.config,
+            node=NodeState.from_payload("ground", json.loads(node_payload())),
+        )
+
+        async def no_op(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        monkeypatch.setattr(runtime.mqtt, "async_start", no_op)
+        monkeypatch.setattr(runtime.poller, "async_set_suspended", no_op)
+        await runtime.async_start()
+        entity = HomeVentilationUpdateEntity(runtime, "ground")
+        assert runtime.offered_image is None
+        assert entity.installed_version == "1.0.0"
+        assert entity.latest_version is None
+        assert entity.extra_state_attributes["manual_image_error"] == expected
+        assert entity.extra_state_attributes["image_source"] is None
+
+        with pytest.raises(InstallationError) as caught:
+            await runtime.async_install("ground", None, lambda value: None)
+        assert caught.value.status == expected
 
     asyncio.run(run())
 
@@ -770,13 +840,18 @@ def test_entry_listener_reloads_once_per_snapshot(
     async def run() -> None:
         class FakeSetupRuntime:
             def __init__(self, hass: Any, entry: Any, snapshot: Any) -> None:
-                del hass, entry, snapshot
+                del snapshot
+                self.hass = hass
+                self.entry = entry
 
             async def async_start(self) -> None:
                 return None
 
             async def async_stop(self) -> None:
                 return None
+
+            async def async_request_reload(self) -> None:
+                await self.hass.config_entries.async_reload(self.entry.entry_id)
 
         monkeypatch.setattr(integration, "IntegrationRuntime", FakeSetupRuntime)
         entry = FakeEntry(
@@ -808,5 +883,127 @@ def test_entry_listener_reloads_once_per_snapshot(
         await listener(hass, entry)  # Options-only notification with unchanged data.
         assert hass.config_entries.reloads == [entry.entry_id]
         assert entry.entry_id in hass.data[DOMAIN]
+
+    asyncio.run(run())
+
+
+def test_entry_listener_defers_and_coalesces_reload_during_two_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Options saves never cancel blocked transfers on either floor."""
+
+    async def run() -> None:
+        entry = FakeEntry(
+            {
+                CONF_FLOORS: [
+                    {"floor_id": "ground", "ota_password": "secret"},
+                    {"floor_id": "upper", "ota_password": "secret"},
+                ],
+                CONF_OFFLINE: False,
+                CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+                CONF_USE_MANUAL_IMAGE: False,
+            }
+        )
+        hass = FakeHass(tmp_path, [entry])
+        monkeypatch.setattr(integration, "async_get_clientsession", lambda hass: None)
+
+        async def no_start(self: IntegrationRuntime) -> None:
+            del self
+
+        async def forward(entry_arg: Any, platforms: Any) -> None:
+            del entry_arg, platforms
+
+        monkeypatch.setattr(IntegrationRuntime, "async_start", no_start)
+        monkeypatch.setattr(
+            hass.config_entries, "async_forward_entry_setups", forward, raising=False
+        )
+        assert await integration.async_setup_entry(hass, entry)
+        runtime = hass.data[DOMAIN][entry.entry_id]
+        image = FirmwareImage("2.0.0", "a" * 64, 5, "github", data=b"image")
+        runtime._repository_candidate = ReleaseCandidate(
+            image, "v2.0.0", "https://github.com/example/project", "v2.0.0"
+        )
+        runtime.image_store = FakeInstallImages([])  # type: ignore[assignment]
+
+        class TwoFloorMQTT:
+            def __init__(self) -> None:
+                self.runtime = {
+                    floor_id: FloorRuntime(
+                        config=FloorConfig(floor_id, "secret"),
+                        node=NodeState.from_payload(
+                            floor_id,
+                            json.loads(node_payload(floor_id, port=8266 + index)),
+                        ),
+                    )
+                    for index, floor_id in enumerate(("ground", "upper"))
+                }
+
+            async def async_probe_install_state(self, floor_id: str) -> None:
+                del floor_id
+
+            async def async_probe_node(self, floor_id: str) -> NodeState:
+                node = self.runtime[floor_id].node
+                assert node is not None
+                return node
+
+            async def async_wait_for_version(
+                self,
+                floor_id: str,
+                target: str,
+                previous: NodeState,
+                *,
+                push: Any = None,
+            ) -> NodeState:
+                if push is not None:
+                    await push()
+                return NodeState(
+                    floor_id, target, previous.ip, previous.ota_port, previous.hostname
+                )
+
+        runtime.mqtt = TwoFloorMQTT()  # type: ignore[assignment]
+        started = {floor_id: asyncio.Event() for floor_id in ("ground", "upper")}
+        release = asyncio.Event()
+
+        class BlockingClient:
+            def __init__(self, host: str, port: int, *args: Any) -> None:
+                del host
+                self.floor_id = "ground" if port == 8266 else "upper"
+
+            async def async_upload(self) -> None:
+                started[self.floor_id].set()
+                await release.wait()
+
+        monkeypatch.setattr(integration, "ArduinoOTAClient", BlockingClient)
+        installs = [
+            asyncio.create_task(
+                runtime.async_install(floor_id, None, lambda value: None)
+            )
+            for floor_id in ("ground", "upper")
+        ]
+        await asyncio.gather(*(event.wait() for event in started.values()))
+        assert len(runtime._install_tasks) == 2
+        listener = entry.update_listeners[0]
+
+        entry.data = {**entry.data, CONF_OFFLINE: True}
+        await listener(hass, entry)
+        entry.data = {
+            **entry.data,
+            CONF_REPOSITORY_URL: "https://github.com/example/project",
+        }
+        await listener(hass, entry)
+        await listener(hass, entry)  # Identical snapshot remains a no-op.
+        assert hass.config_entries.reloads == []
+        assert all(not task.done() and not task.cancelled() for task in installs)
+        assert runtime._reload_pending
+
+        release.set()
+        results = await asyncio.gather(*installs)
+        assert [result.status for result in results] == [STATUS_VERIFIED] * 2
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert hass.config_entries.reloads == [entry.entry_id]
+        assert hass.task_eager_starts == [False]
+        assert not runtime._reload_pending
+        assert not runtime._install_tasks
 
     asyncio.run(run())

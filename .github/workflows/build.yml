@@ -61,6 +61,68 @@ jobs:
             echo "artifact=$ARTIFACT"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Enforce tag source version lockstep
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "Not a tag event; source version lockstep check skipped."
+            exit 0
+          fi
+
+          python3 - "$VERSION" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path.cwd()
+          strict_version = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+
+          def captured(pattern: str, path: str) -> str:
+              match = re.search(pattern, (root / path).read_text(), re.MULTILINE)
+              if match is None:
+                  raise ValueError(f"version not found in {path}")
+              return match.group(1)
+
+          try:
+              tag_version = sys.argv[1]
+              if re.fullmatch(strict_version, tag_version) is None:
+                  raise ValueError(f"invalid tag version: {tag_version!r}")
+              manifest = json.loads(
+                  (root / "custom_components/home_ventilation/manifest.json").read_text()
+              )
+              values = {
+                  "tag": tag_version,
+                  "manifest.json": manifest["version"],
+                  "INTEGRATION_VERSION": captured(
+                      r'^INTEGRATION_VERSION:\s*Final\s*=\s*"([^"]+)"',
+                      "custom_components/home_ventilation/const.py",
+                  ),
+                  "tests/test_metadata.py pin": captured(
+                      r'assert manifest\["version"\] == "([^"]+)"',
+                      "tests/test_metadata.py",
+                  ),
+              }
+          except (OSError, KeyError, TypeError, ValueError) as err:
+              print(f"::error::Version lockstep check failed: {err}")
+              raise SystemExit(1) from err
+
+          if any(
+              not isinstance(value, str) or re.fullmatch(strict_version, value) is None
+              for value in values.values()
+          ):
+              print(f"::error::Unparseable source version: {values}")
+              raise SystemExit(1)
+          if len(set(values.values())) != 1:
+              print(f"::error::Version mismatch: {values}")
+              raise SystemExit(1)
+          print(f"Version lockstep OK: {values}")
+          PY
+
       - name: Reject secret files and private brand tokens
         run: |
           set -euo pipefail

@@ -83,8 +83,6 @@ def _validated_snapshot(data: dict[str, Any]) -> dict[str, Any]:
             floor = FloorConfig.from_dict(raw)
             validate_floor_id(floor.floor_id)
             validate_password(floor.ota_password)
-            if floor.display_name is not None and len(floor.display_name) > 64:
-                raise ValueError("Invalid display name")
             if floor.host_override is not None:
                 validate_host(floor.host_override)
             if floor.floor_id in seen:
@@ -152,6 +150,9 @@ class IntegrationRuntime:
         self._entities: dict[str, Any] = {}
         self._install_locks = {floor_id: asyncio.Lock() for floor_id in floors}
         self._install_tasks: set[asyncio.Task[Any]] = set()
+        self._reload_pending = False
+        self._reload_lock = asyncio.Lock()
+        self._reload_task: asyncio.Task[None] | None = None
         self._started = False
 
     @property
@@ -162,6 +163,41 @@ class IntegrationRuntime:
         if self._repository_candidate is None:
             return None
         return self._repository_candidate.image
+
+    @property
+    def manual_image_error(self) -> str | None:
+        """Return the safe manual-image status key when manual mode is selected."""
+        if not self.snapshot[CONF_USE_MANUAL_IMAGE]:
+            return None
+        return self._manual_error
+
+    async def async_request_reload(self) -> None:
+        """Reload now, or coalesce one reload after all active installs finish."""
+        self._reload_pending = True
+        if self._install_tasks:
+            return
+        await self._async_process_pending_reload()
+
+    def _schedule_pending_reload(self) -> None:
+        """Schedule a deferred reload after the last install leaves the runtime."""
+        if (
+            not self._reload_pending
+            or self._install_tasks
+            or (self._reload_task is not None and not self._reload_task.done())
+        ):
+            return
+        self._reload_task = self.hass.async_create_task(
+            self._async_process_pending_reload(),
+            name="home_ventilation deferred reload",
+            eager_start=False,
+        )
+
+    async def _async_process_pending_reload(self) -> None:
+        """Serialize reloads and leave the request pending if an install starts."""
+        async with self._reload_lock:
+            while self._reload_pending and not self._install_tasks:
+                self._reload_pending = False
+                await self.hass.config_entries.async_reload(self.entry.entry_id)
 
     def async_add_entity(self, entity: Any) -> None:
         """Register one floor entity for state and progress updates."""
@@ -254,10 +290,20 @@ class IntegrationRuntime:
 
     async def async_stop(self) -> None:
         """Cancel tasks, close transports, and unsubscribe everything."""
+        self._reload_pending = False
         self.repository.set_enabled(False)
         await self.poller.async_stop()
         self.mqtt.async_stop()
         current = asyncio.current_task()
+        reload_task = self._reload_task
+        self._reload_task = None
+        if (
+            reload_task is not None
+            and reload_task is not current
+            and not reload_task.done()
+        ):
+            reload_task.cancel()
+            await asyncio.gather(reload_task, return_exceptions=True)
         tasks = [task for task in self._install_tasks if task is not current]
         for task in tasks:
             task.cancel()
@@ -285,6 +331,7 @@ class IntegrationRuntime:
         finally:
             if task is not None:
                 self._install_tasks.discard(task)
+                self._schedule_pending_reload()
 
     async def _async_install_locked(
         self,
@@ -303,7 +350,7 @@ class IntegrationRuntime:
             # Capture what the entity offered before any reload or probe can run.
             offered = self.offered_image
             if offered is None:
-                raise InstallationError(STATUS_IMAGE_INVALID)
+                raise InstallationError(self._manual_error or STATUS_IMAGE_INVALID)
             offered_identity = _image_identity(offered)
             await self._async_reload_manual_image()
             image = self._require_manual_identity(offered_identity)
@@ -389,12 +436,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def _async_entry_updated(
         hass: HomeAssistant, updated_entry: ConfigEntry
     ) -> None:
-        """Reload exactly once for a data snapshot change, not options-only saves."""
+        """Reload changed snapshots, deferring and coalescing during installs."""
         nonlocal loaded_snapshot
         if dict(updated_entry.data) == loaded_snapshot:
             return
         loaded_snapshot = deepcopy(dict(updated_entry.data))
-        await hass.config_entries.async_reload(updated_entry.entry_id)
+        await runtime.async_request_reload()
 
     entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
     return True

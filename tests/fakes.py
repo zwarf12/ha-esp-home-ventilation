@@ -8,7 +8,7 @@ import asyncio
 import hashlib
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -226,10 +226,22 @@ class FakeHass:
         self.config = FakeConfig(root)
         self.config_entries = FakeConfigEntries(entries)
         self.loop = asyncio.get_running_loop()
+        self.task_eager_starts: list[bool] = []
 
     async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:
         """Run synchronous filesystem/upload work outside the event loop."""
         return await self.loop.run_in_executor(None, func, *args)
+
+    def async_create_task(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        name: str | None = None,
+        eager_start: bool = True,
+    ) -> asyncio.Task[Any]:
+        """Record and schedule a runtime task without eager execution."""
+        del name
+        self.task_eager_starts.append(eager_start)
+        return asyncio.create_task(coro)
 
 
 def add_upload(hass: FakeHass, file_id: str, data: bytes, filename: str) -> None:

@@ -13,7 +13,11 @@
   only after D8 HIGH and zero PWM have been verified.
 - LittleFS stores the provisioning record, including credentials, in plaintext
   at `/config.bin` (with `/config.tmp` during saves). Physical access to the ESP
-  is therefore trusted access.
+  is therefore trusted access. Any firmware flashed via OTA can also read this
+  file over the network when the attacker has the OTA password and network
+  reachability while the OFF-gated listener is active. A disclosed OTA password
+  therefore exposes the Wi-Fi/MQTT credentials; reprovision after suspected
+  disclosure.
 - Serial scrollback and shell history can expose typed credentials. Clear them
   after provisioning and do not paste real values into shared notes or issue
   trackers.
@@ -34,6 +38,11 @@ below are recommended for unambiguous transcripts.
 1. With the fans physically disconnected or their power switched off, flash the
    firmware and connect the serial terminal. Do not rely on software OFF during
    reset or flashing; verify D8 HIGH and zero PWM before reconnecting the fans.
+   **Before the first OTA update, USB-flash the exact tagged release's
+   `firmware.bin` once and verify it against the published
+   `firmware.bin.sha256`.** Firmware reporting `dev` or any non-`X.Y.Z` version
+   cannot receive OTA updates, including manual-image updates. Prefer permanent
+   GitHub release assets because CI artifacts expire after 7 days.
 2. Enter `HELP`, then `STATUS` and `CONFIG`. On a missing or partial
    configuration, the boot messages list the missing groups. For an existing
    installation, inspect `CONFIG` before changing anything. Use
@@ -70,9 +79,12 @@ For the fictitious floor ID `example-floor`, the base topic is
 object-ID/`unique_id` prefix is `homevent_example_floor`. Hyphens in a floor ID
 are converted to underscores in MQTT object IDs, `unique_id` values, and
 discovery topics only. Home Assistant registry `entity_id` values instead come
-from the device name (`Ventilation <display name>`) and entity name; the
-firmware publishes no `default_entity_id`. Look up the actual entities under
-**Settings → Devices & services → Devices → the MQTT device → Entities** rather
+from the device name (`Ventilation <floor name>`) and entity name; the
+firmware publishes no `default_entity_id`. The firmware
+`SET FLOOR "<id>" "<name>"` name is authoritative for MQTT device/registry
+naming; the integration has no separate display-name option. Look up the actual
+entities under **Settings → Devices & services → Devices → the MQTT device →
+Entities** rather
 than deriving registry IDs from the floor ID.
 
 ## Validation rules
@@ -81,11 +93,12 @@ than deriving registry IDs from the floor ID.
   `^[a-z0-9]+(-[a-z0-9]+)*$`. Thus lowercase alphanumeric segments separated
   by single hyphens are accepted; leading/trailing or repeated hyphens and
   uppercase characters are not.
-- OTA password: choose **1-64 UTF-8 bytes** with no NUL/control characters.
-  This conservative rule avoids unsupported serial and Home Assistant control
-  character cases; use exactly the same strong, unique value in the ESP and the
-  integration. The firmware stores the supplied bytes, while the integration
-  validates UTF-8 byte length and serial character rules.
+- OTA password: the accepted range remains **1-64 UTF-8 bytes** with no
+  NUL/control characters. One-byte passwords are accepted but trivially
+  enumerable offline; use **at least 12 randomly generated characters** and
+  exactly the same unique value in the ESP and the integration. The firmware
+  stores the supplied bytes, while the integration validates UTF-8 byte length
+  and serial character rules.
 - MQTT host: intended for hostname or IPv4-literal input, at **1-253
   characters**, with every character in `[A-Za-z0-9._-]`. This is a charset and
   length check, **not** full hostname/IP validation; invalid-looking strings can
@@ -104,7 +117,7 @@ than deriving registry IDs from the floor ID.
 | `SET WIFI "<ssid>" "<pass>"` | Save the Wi-Fi group. SSID is 1-32 bytes; the password may be empty or 8-64 bytes. |
 | `SET MQTT "<host>" <port> "<user>" "<pass>"` | Save broker host, port, and optional credentials. Host: 1-253 chars from `[A-Za-z0-9._-]` only (intended for hostname/IPv4-literal input; no IPv6 or `host:port`; charset check only). User/password: 128 bytes maximum each; empty user requires empty password. Quote both credential fields. |
 | `SET OTA "<pass>"` | Save the required per-floor OTA password. |
-| `SET FLOOR "<id>" "<name>"` | Save the floor ID and display name. |
+| `SET FLOOR "<id>" "<name>"` | Save the floor ID and authoritative MQTT device/registry name. |
 | `CONFIG` | Show configuration status, present/missing groups, non-secret values, and masked password states. |
 | `FACTORY_RESET CONFIRM` | Logically wipe LittleFS provisioning and restart; OFF-only and destructive to all groups. |
 | `REBOOT` | Apply saved provisioning and restart; OFF-only. |

@@ -5,6 +5,11 @@ configuration backups, credentials, or firmware binaries.
 
 ## Update not offered
 
+- **Firmware reporting `dev` or any non-`X.Y.Z` version cannot receive OTA
+  updates, including manual-image updates.** Before the first OTA update,
+  USB-flash the exact tagged release's `firmware.bin` once and verify it against
+  the published `firmware.bin.sha256`. Prefer permanent GitHub release assets;
+  CI artifacts expire after 7 days.
 - A lightweight 404 before the first tagged release, including a pre-v2.0.0
   installation, is normal. It clears the candidate and does not stop later
   polling.
@@ -18,32 +23,49 @@ configuration backups, credentials, or firmware binaries.
 - A manual image requires both a strict target version and the expected bare
   64-character SHA-256. A binary without trusted metadata is not sufficient;
   an invalid or missing manual image never falls back to a repository image.
+  If manual mode is selected and the update entity is unknown or has no offer,
+  a missing, corrupt, or changed image may be the cause: inspect the visible
+  `manual_image_error` attribute and re-upload a valid binary and metadata.
 - Check that the installed version is strictly older than the candidate and
-  that the floor has a valid node snapshot. Repository rate limits and offline
-  mode can also explain the absence of an offer.
+  that the floor has a valid node snapshot. After a successful poll, the normal
+  wait is up to **6 hours 5 minutes**; reloading the integration starts a fresh
+  immediate poll **when online repository polling is enabled**. Repository rate
+  limiting (including 403/429 responses) and offline mode can delay updates
+  further.
 
-## OTA deferral, authentication, and timeouts
+## OTA rejection, authentication, and timeouts
 
 Installation uses fresh MQTT probes, not cached values. The mode must be
 exactly **OFF** and the online state exactly **online** immediately before the
 client is constructed. The ESP listener is started only while provisioned,
-network-ready, and in OFF. A push attempted in VENT or COOL therefore gets no
-listener response and times out; the integration defers rather than forcing a
-flash while fans are running.
+network-ready, and in OFF. If the floor is not exactly OFF/online, installation
+is **not started**: correct the state and click **Install** again; no scheduler
+or automatic later attempt exists.
 
 The integration makes one explicit push and has no automatic retry or reflash
 path. After correcting the cause, perform one new user-initiated retry; that
 action repeats the fresh probes. Post-flash verification waits up to **120
 seconds** for a new **LIVE** node message containing the target version. A
 retained replay does not verify an installation, and a wrong-version live
-message does not end the verification window early.
+message does not end the verification window early. On slow or recovering
+networks, a verification timeout can be **inconclusive**: wait a few minutes,
+inspect the node topic and installed version, and click **Install** again only
+if the version did not change.
 
 OTA requires the per-floor password. A mismatch can produce an authentication
 failure; confirm that the same strong unique password is configured on the ESP
-and in the integration without printing it. Provisioning password changes on
-the ESP require a reboot. ArduinoOTA challenge-response also permits offline
-password guessing, so protect the network and rotate credentials after suspected
-disclosure.
+and in the integration without printing it. One-byte passwords are accepted but
+trivially enumerable offline; use **at least 12 randomly generated characters**.
+Provisioning password changes on the ESP require a reboot. ArduinoOTA
+challenge-response also permits offline password guessing, so protect the
+network and rotate credentials after suspected disclosure.
+
+The HA integration client sends ArduinoOTA **command 0 only**. The stock core
+also accepts authenticated command 100 (`U_FS`) while the OFF-gated listener is
+active. This write-only path can destroy or forge LittleFS provisioning and
+persist across app-only updates; it is not a read/exfiltrate primitive and is
+subsumed by command 0 for anyone holding the password. Recover through serial
+reprovisioning or a factory reset (use a full-chip erase for secure erasure).
 
 ## Reverse TCP, UDP, firewall, and hosting
 
@@ -58,10 +80,13 @@ connection from the ESP to the Home Assistant host for the transfer. Check:
 3. That HAOS or host networking is used where possible. A **Docker bridge**
    network can apply NAT that prevents the ESP from reaching the container's
    route-selected address, resulting in an OTA timeout.
-4. The floor's `host_override` when addressing must be fixed. A configured host
-   override takes precedence over MQTT-derived addressing and uses port 8266;
-   it also disables MQTT-derived address updates for installation on that floor.
-   Without an override, a broker publisher can influence the advertised endpoint.
+4. The floor's `host_override` when the ESP destination must be fixed. A
+   configured override takes precedence over MQTT-derived addressing and uses
+   port 8266; it also disables MQTT-derived address updates for installation on
+   that floor. It selects the **remote ESP destination only**, does not change
+   the reverse listener's route-selected local address, and is **not a Docker
+   callback fix**; use HAOS or host networking for that problem. Without an
+   override, a broker publisher can influence the advertised endpoint.
 
 ## MQTT discovery, ACLs, and availability
 
@@ -82,7 +107,7 @@ homeassistant/binary_sensor/homevent_example_floor_fault/config
 These discovery topics and their payload `object_id`/`unique_id` values are
 floor-ID-derived; the firmware's object-ID conversion replaces hyphens with
 underscores. They do **not** determine Home Assistant registry `entity_id`
-values. HA generates registry IDs from the device name (`Ventilation <display
+values. HA generates registry IDs from the device name (`Ventilation <floor
 name>`), entity name, and possibly the area name, and the firmware publishes no
 `default_entity_id`.
 Look up actual entities under **Settings → Devices & services → Devices → the

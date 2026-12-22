@@ -68,10 +68,11 @@ firewalls, and broker ACLs.
    **Integration**, and choose **Add**. Then find **Home Ventilation** in the
    HACS integration list, install it, and restart Home Assistant.
 3. Add one singleton `home_ventilation` integration entry. It can contain any
-   number of floors. Each floor needs its own OTA password; a display name and
-   a host override are optional. Discovered but unconfigured nodes remain
-   visible in the options flow and do not get entities until those required
-   values are supplied.
+   number of floors. Each floor needs its own OTA password; only a host override
+   is optional. The firmware `SET FLOOR "<id>" "<name>"` name is authoritative
+   for MQTT device/registry naming; the integration has no display-name field.
+   Discovered but unconfigured nodes remain visible in the options flow and do
+   not get entities until those required values are supplied.
 
 The integration reuses the existing MQTT connection; it does not create a
 second broker connection.
@@ -84,14 +85,23 @@ output, and reboot while the fans are OFF. See the
 [provisioning reference](docs/provisioning.md) for the complete command set,
 first-boot walkthrough, validation rules, and privacy precautions.
 
+> **First OTA update requires a tagged-release baseline.** Firmware reporting
+> `dev` or any non-`X.Y.Z` version cannot receive OTA updates, **including
+> manual-image updates**. Before the first OTA update, USB-flash the exact
+> tagged release's `firmware.bin` once and verify it against the published
+> `firmware.bin.sha256`. Prefer permanent GitHub release assets; CI artifacts
+> expire after 7 days.
+
 ## Home Assistant hosting
 
 HAOS and host networking are the primary supported hosting arrangements. A
 **Docker bridge** network uses NAT and can prevent the ESP reverse-TCP OTA
 callback from reaching the route-selected container address, often appearing
 as an OTA timeout. The host firewall must permit the ephemeral reverse
-connection. If necessary, configure the floor's host override as described in
-[troubleshooting](docs/troubleshooting.md).
+connection. Use HAOS or host networking rather than Docker bridge NAT. The
+floor's `host_override` selects the remote ESP destination only; it does not
+change the reverse listener's local address and is **not** a Docker callback
+fix. See [troubleshooting](docs/troubleshooting.md).
 
 ## Home Assistant firmware updates
 
@@ -101,9 +111,10 @@ connection; it does not create a second MQTT connection. One singleton config
 entry can contain any number of floors and creates one firmware update entity
 per configured floor. Every floor requires its own OTA password (1–64 UTF-8
 bytes; unsupported serial control characters and unpaired surrogates are
-rejected). A display name and a host override are optional. Discovered but
-unconfigured nodes remain visible in the options flow and do not get entities
-until a floor and password are supplied.
+rejected). One-byte passwords are accepted but trivially enumerable offline;
+use **at least 12 randomly generated characters**. A host override is optional.
+Discovered but unconfigured nodes remain visible in the options flow and do not
+get entities until a floor and password are supplied.
 
 The update entity links directly to the existing device created by MQTT
 discovery; it does not create a device from identifiers. HA scopes device
@@ -129,7 +140,11 @@ device.
   is `zwarf12/ha-esp-home-ventilation`. A lightweight `version.txt` request is
   made every six hours with up to five minutes of jitter. The full release API
   is used only when that version changes. Unauthenticated rate-limit responses
-  are backed off using `Retry-After` and `x-ratelimit-reset`.
+  are backed off using `Retry-After` and `x-ratelimit-reset`. **Changing the
+  repository changes who is trusted for code flashed to the device.** All
+  integrity checks are intra-repository: SHA-256 proves consistency, not
+  publisher identity. The manual-image flow supports out-of-band SHA-256
+  pinning for higher-security setups.
 - A lightweight 404 before the first tagged release (including pre-v2.0.0
   installations) is normal: it means no release is available, clears the
   candidate, and does not stop future polling.
@@ -180,11 +195,18 @@ Anyone with broker publish access can influence node update offers and, when no
 host override is configured, installation endpoints. Node addresses that are
 loopback, unspecified, multicast, or broadcast are rejected as defense in
 depth, but this is not a complete defense against a malicious broker publisher.
-ArduinoOTA challenge-response also permits offline OTA password guessing. Use
-strong, unique OTA passwords and broker ACL separation where supported; protect
-config-entry backups and reprovision after disclosure. OTA authentication
-values, passwords, password hashes, and nonces are never exposed in entity
-attributes or logs. Provisioning password changes on the ESP require a reboot.
+Combined, broker publish access, a floor that is OFF with its listener active,
+no `host_override`, and LAN reachability let an attacker supply a false endpoint
+for the integration's single OTA push, capture the challenge-response, crack
+the OTA password, and flash malicious firmware that reads and exfiltrates
+plaintext Wi-Fi/MQTT credentials. Set `host_override` to the real ESP address
+and enforce per-floor broker ACLs whenever the broker segment is not fully
+trusted. ArduinoOTA challenge-response also permits offline OTA password
+guessing. Use strong, unique OTA passwords and broker ACL separation where
+supported; protect config-entry backups and reprovision after disclosure. OTA
+authentication values, passwords, password hashes, and nonces are never
+exposed in entity attributes or logs. Provisioning password changes on the ESP
+require a reboot.
 
 Firmware state, LWT availability, and post-flash versions arrive over the
 existing MQTT push connection, so the manifest uses `local_push`; GitHub
@@ -195,17 +217,26 @@ polling only discovers candidates.
 Treat the broker, local network, and physical access to the ESP as trusted
 security boundaries. Broker publishers can alter retained state and discovery
 information, and ArduinoOTA authentication is susceptible to offline password
-guessing. Use strong unique OTA passwords, separate broker ACLs for each floor
-where supported, protect Home Assistant backups, and reprovision after any
-suspected disclosure. Authentication values are not logged. Serial
-provisioning can expose credentials in terminal scrollback or shell history;
-see [provisioning](docs/provisioning.md).
+guessing. Use strong unique OTA passwords and separate broker ACLs for each
+floor where supported. The integration stores the OTA password in plaintext in
+Home Assistant's `.storage/core.config_entries`; protect the live file and
+backups, and reprovision after any suspected disclosure. Authentication values
+are not logged. Serial provisioning can expose credentials in terminal
+scrollback or shell history; see [provisioning](docs/provisioning.md).
+
+The HA integration client sends ArduinoOTA **command 0 only**. The stock core
+also accepts authenticated command 100 (`U_FS`) while the OFF-gated listener is
+active. That write-only path can destroy or forge LittleFS provisioning,
+persisting across app-only updates; it is not a read/exfiltrate primitive and
+is subsumed by command 0 for anyone holding the password. Recovery requires
+serial reprovisioning or a factory reset (a full-chip erase for secure
+erasure).
 
 ## Troubleshooting
 
-See [Troubleshooting](docs/troubleshooting.md) for update offers, OTA deferral
-and timeouts, reverse TCP and firewall checks, MQTT discovery and ACLs, display
-behavior, calibration, and serial recovery.
+See [Troubleshooting](docs/troubleshooting.md) for update offers, OTA rejection,
+authentication and timeouts, reverse TCP and firewall checks, MQTT discovery and
+ACLs, display behavior, calibration, and serial recovery.
 
 ## Home Assistant examples
 
@@ -217,11 +248,12 @@ Assistant instance first.
 
 Discovery topics and payload `unique_id`/`object_id` values are derived from the
 floor ID, but registry `entity_id` values are not. Home Assistant generates the
-latter from the device name (`Ventilation <display name>`), entity name, and
-possibly the area name; the firmware publishes no `default_entity_id`. This
-applies to all six firmware MQTT entities: Mode, Airflow orientation, Fan
-level, Fan supply voltage, Online, and Fan fault. Before importing the YAML,
-replace every `YOUR_...` placeholder with
+latter from the device name (`Ventilation <floor name>`), entity name, and
+possibly the area name; the firmware publishes no `default_entity_id`. The
+firmware `SET FLOOR "<id>" "<name>"` name is authoritative for this MQTT
+device/registry naming. This applies to all six firmware MQTT entities: Mode,
+Airflow orientation, Fan level, Fan supply voltage, Online, and Fan fault.
+Before importing the YAML, replace every `YOUR_...` placeholder with
 the actual entity selected under **Settings → Devices & services → Devices →
 the MQTT device → Entities**, or rename the entities in that UI. Do not infer a
 registry ID from `homevent_example_floor_...`; a unique ID, discovery object ID,

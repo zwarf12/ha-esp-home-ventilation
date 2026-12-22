@@ -13,7 +13,6 @@ MQTT_DOMAIN: Final = "mqtt"
 CONF_FLOORS: Final = "floors"
 CONF_FLOOR_ID: Final = "floor_id"
 CONF_OTA_PASSWORD: Final = "ota_password"
-CONF_DISPLAY_NAME: Final = "display_name"
 CONF_HOST_OVERRIDE: Final = "host_override"
 CONF_OFFLINE: Final = "offline"
 CONF_REPOSITORY_URL: Final = "repository_url"
@@ -66,6 +65,7 @@ STATUS_DEFERRED_MODE: Final = "deferred_mode"
 STATUS_DEFERRED_OFFLINE: Final = "deferred_offline"
 STATUS_PROBE_TIMEOUT: Final = "probe_timeout"
 STATUS_OFFLINE: Final = "offline"
+STATUS_MQTT_UNAVAILABLE: Final = "mqtt_unavailable"
 STATUS_OTA_ENDPOINT_UNKNOWN: Final = "ota_endpoint_unknown"
 STATUS_VERSION_NOT_NEWER: Final = "version_not_newer"
 STATUS_VERSION_UNKNOWN: Final = "version_unknown"
@@ -88,6 +88,7 @@ ERROR_KEYS: Final = (
     STATUS_DEFERRED_OFFLINE,
     STATUS_PROBE_TIMEOUT,
     STATUS_OFFLINE,
+    STATUS_MQTT_UNAVAILABLE,
     STATUS_OTA_ENDPOINT_UNKNOWN,
     STATUS_VERSION_NOT_NEWER,
     STATUS_VERSION_UNKNOWN,

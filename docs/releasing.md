@@ -14,18 +14,20 @@ commit, FOUR pre-tag source values must identify the same version:
 4. The hard-pinned manifest assertion in `tests/test_metadata.py`.
 
 The manifest, integration constant, and test pin contain `X.Y.Z` without the
-leading `v` and must be bumped together. The lockstep script below checks
-these four values before tagging.
+leading `v` and must be bumped together. The lockstep script below remains a
+manual pre-tag convenience. On tag events, CI now fails the build before
+compile/packaging unless tag-minus-`v`, the manifest version,
+`INTEGRATION_VERSION`, and the test pin all match and parse as strict semver.
 
 CI separately derives TWO artifact values from that tag: firmware `SW_VERSION`
 and generated `version.txt` in the packaged artifact. Both contain `X.Y.Z`
-without the leading `v`. They are aligned with the tag by construction, but
-CI does not compare them with the three source-file values, and their artifact
-verification is possible only AFTER publication. Check the published
-`version.txt` and `build-metadata.json` during post-publication follow-up;
-they are not pre-tag verification gates. Local firmware builds default to
-`dev`, so a local binary is not a release candidate unless the release build
-injects the intended version through CI.
+without the leading `v` and are aligned with the tag by construction. Check the
+published `version.txt` and `build-metadata.json` during post-publication
+follow-up. Local firmware builds default to `dev`, so a local binary is not a
+release candidate unless the release build injects the intended version through
+CI. A device reporting `dev` or another non-`X.Y.Z` version cannot receive OTA
+updates, including manual-image updates; USB-flash the exact tagged release's
+verified `firmware.bin` before its first OTA update.
 
 Set the proposed tag and run this check before tagging:
 
@@ -97,7 +99,8 @@ step cannot lead to an unreviewed tag even if a pasted line is missed.
 ### Manual maintainer checks
 
 1. Run the version-lockstep command above and the test suite. The workflows do
-   not run pytest, so CI is not a substitute for this command:
+   not run pytest, so CI does not replace the test suite; the manual lockstep
+   command remains a pre-tag convenience:
 
    ```zsh
    uv run --python 3.14 --with-requirements requirements_test.txt pytest -q
@@ -179,17 +182,18 @@ pass before tagging:
 - **Firmware CI and release / Scan, compile, and check size:** secret-file
   rejection, private-brand-token scan, pinned dependency installation, compile,
   and size gates. On a tag event it also validates the strict tag, derives the
-  version, and checks that the checkout matches the tagged commit.
+  version, checks that the checkout matches the tagged commit, and enforces the
+  tag/manifest/`INTEGRATION_VERSION`/test-pin source-version lockstep before
+  compile and packaging.
 - **hassfest** — **Hassfest validation / Validate Home Assistant integration**.
 - **HACS** — **HACS validation / Validate HACS integration**. The current HACS repository
   description/topics issue is user-side repository metadata and must be
   resolved before the first release. Do not edit workflows or otherwise bypass
   validation to make it pass.
 
-These automated checks do not replace the manual pytest, YAML, version-lockstep,
-and complete-diff reviews above. CI enforcement of the source-version lockstep
-would be optional future hardening; changing the workflow is outside this
-documentation procedure.
+These automated checks do not replace the manual pytest, YAML, and
+complete-diff reviews above. CI enforces the source-version lockstep on tag
+events; the manual command above remains a pre-tag convenience.
 
 ## Tag and automatically publish exactly one reviewed commit
 

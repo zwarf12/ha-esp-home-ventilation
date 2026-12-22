@@ -22,7 +22,6 @@ from homeassistant.helpers import selector
 import voluptuous as vol
 
 from .const import (
-    CONF_DISPLAY_NAME,
     CONF_FIRMWARE_FILE,
     CONF_FLOOR_ID,
     CONF_FLOORS,
@@ -38,6 +37,7 @@ from .const import (
     DEFAULT_NAME,
     DEFAULT_REPOSITORY_URL,
     DOMAIN,
+    STATUS_CHECKSUM_MISMATCH,
     STATUS_IMAGE_INVALID,
 )
 from .images import ImageStore, valid_sha256
@@ -80,13 +80,6 @@ def validate_password(value: str, *, allow_blank: bool = False) -> str:
         # Raise outside the codec handler so its secret-bearing exception is not
         # retained as context on the validation error.
         raise vol.Invalid("invalid_ota_password")
-    return value
-
-
-def validate_optional_name(value: str) -> str:
-    """Validate an optional display name."""
-    if len(value) > 64:
-        raise vol.Invalid("invalid_display_name")
     return value
 
 
@@ -137,9 +130,6 @@ def _floor_schema(*, editing: bool) -> vol.Schema:
                 _text(password=True),
                 lambda value: validate_password(value, allow_blank=editing),
             ),
-            vol.Optional(CONF_DISPLAY_NAME, default=""): vol.All(
-                _text(), validate_optional_name
-            ),
             vol.Optional(CONF_HOST_OVERRIDE, default=""): vol.All(
                 _text(), validate_host
             ),
@@ -155,9 +145,6 @@ def _initial_schema() -> vol.Schema:
             vol.Required(CONF_FLOOR_ID): vol.All(_text(), validate_floor_id),
             vol.Required(CONF_OTA_PASSWORD): vol.All(
                 _text(password=True), validate_password
-            ),
-            vol.Optional(CONF_DISPLAY_NAME, default=""): vol.All(
-                _text(), validate_optional_name
             ),
             vol.Optional(CONF_HOST_OVERRIDE, default=""): vol.All(
                 _text(), validate_host
@@ -217,7 +204,6 @@ class HomeVentilationConfigFlow(ConfigFlow, domain=DOMAIN):
                 floor = FloorConfig(
                     floor_id=user_input[CONF_FLOOR_ID],
                     ota_password=user_input[CONF_OTA_PASSWORD],
-                    display_name=user_input.get(CONF_DISPLAY_NAME) or None,
                     host_override=user_input.get(CONF_HOST_OVERRIDE) or None,
                 )
             except KeyError:
@@ -297,7 +283,6 @@ class HomeVentilationOptionsFlow(OptionsFlow):
                         replacement = FloorConfig(
                             floor_id=floor_id,
                             ota_password=password,
-                            display_name=user_input.get(CONF_DISPLAY_NAME) or None,
                             host_override=user_input.get(CONF_HOST_OVERRIDE) or None,
                         )
                         floors = [
@@ -365,31 +350,42 @@ class HomeVentilationOptionsFlow(OptionsFlow):
                     previous_generation = 0
                 try:
                     parse_version(user_input[CONF_VERSION])
-                    if not valid_sha256(user_input[CONF_SHA256]):
-                        raise ValueError("Invalid SHA-256")
-                    store = ImageStore(
-                        self.hass, Path(self.hass.config.path("home_ventilation"))
-                    )
-                    image = await store.async_consume_upload(
-                        user_input[CONF_FIRMWARE_FILE],
-                        user_input[CONF_VERSION],
-                        user_input[CONF_SHA256],
-                        generation=previous_generation + 1,
-                    )
-                except InstallationError as err:
-                    errors[CONF_FIRMWARE_FILE] = err.status
                 except (ValueError, KeyError):
                     errors[CONF_VERSION] = STATUS_IMAGE_INVALID
-                except (OSError, RuntimeError):
-                    errors[CONF_FIRMWARE_FILE] = STATUS_IMAGE_INVALID
                 else:
-                    snapshot[CONF_USE_MANUAL_IMAGE] = user_input[CONF_USE_MANUAL_IMAGE]
-                    snapshot[CONF_MANUAL_IMAGE_IDENTITY] = {
-                        "version": image.version,
-                        "sha256": image.sha256,
-                        "generation": image.generation,
-                    }
-                    return self._save(snapshot)
+                    if not valid_sha256(user_input.get(CONF_SHA256)):
+                        errors[CONF_SHA256] = STATUS_IMAGE_INVALID
+                    else:
+                        try:
+                            store = ImageStore(
+                                self.hass,
+                                Path(self.hass.config.path("home_ventilation")),
+                            )
+                            image = await store.async_consume_upload(
+                                user_input[CONF_FIRMWARE_FILE],
+                                user_input[CONF_VERSION],
+                                user_input[CONF_SHA256],
+                                generation=previous_generation + 1,
+                            )
+                        except InstallationError as err:
+                            field = (
+                                CONF_SHA256
+                                if err.status == STATUS_CHECKSUM_MISMATCH
+                                else CONF_FIRMWARE_FILE
+                            )
+                            errors[field] = err.status
+                        except (OSError, RuntimeError, ValueError, KeyError):
+                            errors[CONF_FIRMWARE_FILE] = STATUS_IMAGE_INVALID
+                        else:
+                            snapshot[CONF_USE_MANUAL_IMAGE] = user_input[
+                                CONF_USE_MANUAL_IMAGE
+                            ]
+                            snapshot[CONF_MANUAL_IMAGE_IDENTITY] = {
+                                "version": image.version,
+                                "sha256": image.sha256,
+                                "generation": image.generation,
+                            }
+                            return self._save(snapshot)
         return self.async_show_form(
             step_id="manual_image",
             data_schema=_manual_schema(snapshot),

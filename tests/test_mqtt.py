@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 from fakes import FakeHass, FakeMessage, FakeMqttRegistry, node_payload
 from homeassistant.core import HassJobType, get_hassjob_callable_job_type
+from homeassistant.exceptions import HomeAssistantError
 
 import custom_components.home_ventilation.mqtt as mqtt_module
 from custom_components.home_ventilation.const import (
     STATUS_DEFERRED_MODE,
+    STATUS_MQTT_UNAVAILABLE,
     STATUS_VERIFICATION_TIMEOUT,
 )
 from custom_components.home_ventilation.models import (
@@ -256,6 +258,34 @@ def test_version_verification_rejects_deferred_pre_gate_target(
             get_hassjob_callable_job_type(item.callback) is HassJobType.Callback
             for item in registry.subscriptions
         )
+
+    asyncio.run(run())
+
+
+def test_subscription_failures_use_mqtt_specific_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinguish MQTT subscription failures from repository offline status."""
+
+    async def run() -> None:
+        async def fail_subscribe(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            raise HomeAssistantError("MQTT unavailable")
+
+        monkeypatch.setattr(mqtt_module, "async_subscribe", fail_subscribe)
+        manager = MqttFloorManager(
+            FakeHass(tmp_path),
+            {"ground": FloorConfig("ground", "secret")},
+            lambda floor_id: None,
+        )
+        with pytest.raises(InstallationError) as probe:
+            await manager.async_probe_install_state("ground")
+        assert probe.value.status == STATUS_MQTT_UNAVAILABLE
+
+        previous = NodeState.from_payload("ground", json.loads(node_payload()))
+        with pytest.raises(InstallationError) as verification:
+            await manager.async_wait_for_version("ground", "2.0.0", previous)
+        assert verification.value.status == STATUS_MQTT_UNAVAILABLE
 
     asyncio.run(run())
 

@@ -7,7 +7,6 @@
         "data": {
           "floor_id": "Floor ID",
           "ota_password": "OTA password",
-          "display_name": "Display name (optional)",
           "host_override": "Host override (optional)"
         }
       }
@@ -15,7 +14,6 @@
     "error": {
       "invalid_floor_id": "Use 1–32 lowercase letters, digits, or single hyphens.",
       "invalid_ota_password": "The OTA password must be 1–64 UTF-8 bytes and contain no unsupported control characters.",
-      "invalid_display_name": "The display name must not exceed 64 characters.",
       "invalid_host_override": "Enter a valid host name or IPv4 address without a port.",
       "image_invalid": "The configuration is invalid."
     },
@@ -40,7 +38,6 @@
         "data": {
           "floor_id": "Floor ID",
           "ota_password": "OTA password (blank keeps the existing password)",
-          "display_name": "Display name (optional)",
           "host_override": "Host override (optional)",
           "remove_floor": "Remove this floor"
         }
@@ -67,7 +64,6 @@
     "error": {
       "invalid_floor_id": "Use 1–32 lowercase letters, digits, or single hyphens.",
       "invalid_ota_password": "The OTA password must be 1–64 UTF-8 bytes and contain no unsupported control characters.",
-      "invalid_display_name": "The display name must not exceed 64 characters.",
       "invalid_host_override": "Enter a valid host name or IPv4 address without a port.",
       "invalid_repository_url": "Use an HTTPS github.com/owner/repo URL without extra path components.",
       "unknown_floor": "The floor to remove is not configured.",
@@ -84,10 +80,11 @@
     }
   },
   "exceptions": {
-    "deferred_mode": {"message": "Installation was deferred because floor {floor_id} is not exactly OFF."},
-    "deferred_offline": {"message": "Installation was deferred because the integration or floor {floor_id} is offline."},
+    "deferred_mode": {"message": "Installation was not started because floor {floor_id} is not exactly OFF. Correct the state and click Install again."},
+    "deferred_offline": {"message": "Installation was not started because the integration or floor {floor_id} is offline. Correct the state and click Install again."},
     "probe_timeout": {"message": "A fresh retained MQTT probe for floor {floor_id} timed out."},
     "offline": {"message": "Repository contact is unavailable or disabled."},
+    "mqtt_unavailable": {"message": "The Home Assistant MQTT integration or broker connection is unavailable; restore MQTT connectivity and click Install again."},
     "ota_endpoint_unknown": {"message": "No current OTA endpoint is known for floor {floor_id}."},
     "version_not_newer": {"message": "The selected image is not strictly newer for floor {floor_id}."},
     "version_unknown": {"message": "The installed version for floor {floor_id} is unknown or invalid."},

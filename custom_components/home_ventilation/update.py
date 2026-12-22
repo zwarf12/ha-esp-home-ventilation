@@ -87,7 +87,7 @@ class HomeVentilationUpdateEntity(UpdateEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Expose safe status metadata only, never credentials or nonces."""
+        """Expose safe status metadata; endpoint_stale is not a retry gate."""
         current = self.runtime.mqtt.runtime.get(self.floor_id)
         image = self.runtime.offered_image
         return {
@@ -95,6 +95,7 @@ class HomeVentilationUpdateEntity(UpdateEntity):
             "status": self._status,
             "endpoint_stale": current.endpoint_stale if current else True,
             "image_source": image.source if image is not None else None,
+            "manual_image_error": self.runtime.manual_image_error,
             "repository_status": self.runtime.repository_status,
         }
 

@@ -9,12 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .const import (
-    CONF_DISPLAY_NAME,
-    CONF_FLOOR_ID,
-    CONF_HOST_OVERRIDE,
-    CONF_OTA_PASSWORD,
-)
+from .const import CONF_FLOOR_ID, CONF_HOST_OVERRIDE, CONF_OTA_PASSWORD
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +18,6 @@ class FloorConfig:
 
     floor_id: str
     ota_password: str = field(repr=False)
-    display_name: str | None = None
     host_override: str | None = None
 
     def to_dict(self) -> dict[str, str]:
@@ -32,8 +26,6 @@ class FloorConfig:
             CONF_FLOOR_ID: self.floor_id,
             CONF_OTA_PASSWORD: self.ota_password,
         }
-        if self.display_name:
-            result[CONF_DISPLAY_NAME] = self.display_name
         if self.host_override:
             result[CONF_HOST_OVERRIDE] = self.host_override
         return result
@@ -43,15 +35,12 @@ class FloorConfig:
         """Build a floor from an entry snapshot without coercing invalid types."""
         floor_id = value[CONF_FLOOR_ID]
         password = value[CONF_OTA_PASSWORD]
-        display_name = value.get(CONF_DISPLAY_NAME) or None
         host_override = value.get(CONF_HOST_OVERRIDE) or None
         if not isinstance(floor_id, str) or not isinstance(password, str):
             raise TypeError("Floor ID and password must be strings")
-        if display_name is not None and not isinstance(display_name, str):
-            raise TypeError("Display name must be a string")
         if host_override is not None and not isinstance(host_override, str):
             raise TypeError("Host override must be a string")
-        return cls(floor_id, password, display_name, host_override)
+        return cls(floor_id, password, host_override)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +91,7 @@ class NodeState:
 
 @dataclass(frozen=True, slots=True)
 class FloorRuntime:
-    """A immutable snapshot of configured and discovered floor state."""
+    """Floor state; endpoint_stale is offline metadata, not a retry gate."""
 
     config: FloorConfig
     node: NodeState | None = None

@@ -25,7 +25,7 @@ from .const import (
     PROBE_TIMEOUT_SECONDS,
     STATUS_DEFERRED_MODE,
     STATUS_DEFERRED_OFFLINE,
-    STATUS_OFFLINE,
+    STATUS_MQTT_UNAVAILABLE,
     STATUS_PROBE_TIMEOUT,
     STATUS_VERIFICATION_TIMEOUT,
     VERSION_VERIFY_TIMEOUT_SECONDS,
@@ -177,18 +177,6 @@ class MqttFloorManager:
         self._discovered.pop(topic_floor, None)
         self._on_change(topic_floor)
 
-    def mark_endpoint_stale(self, floor_id: str) -> None:
-        """Prevent reuse of an endpoint after offline/OTA failure."""
-        current = self._runtime[floor_id]
-        self._runtime[floor_id] = FloorRuntime(
-            config=current.config,
-            node=current.node,
-            mode=current.mode,
-            online=current.online,
-            endpoint_stale=True,
-        )
-        self._on_change(floor_id)
-
     async def async_probe_retained(self, topic: str) -> str:
         """Create a new subscription and await its first payload."""
         loop = asyncio.get_running_loop()
@@ -204,7 +192,7 @@ class MqttFloorManager:
                 self.hass, topic, received, qos=0, encoding="utf-8"
             )
         except HomeAssistantError as err:
-            raise InstallationError(STATUS_OFFLINE) from err
+            raise InstallationError(STATUS_MQTT_UNAVAILABLE) from err
         try:
             return await asyncio.wait_for(future, PROBE_TIMEOUT_SECONDS)
         finally:
@@ -267,7 +255,7 @@ class MqttFloorManager:
                 self.hass, topic, received, qos=0, encoding="utf-8"
             )
         except HomeAssistantError as err:
-            raise InstallationError(STATUS_OFFLINE) from err
+            raise InstallationError(STATUS_MQTT_UNAVAILABLE) from err
         try:
             # The subscription and its retained baseline exist before the push.
             if push is not None:

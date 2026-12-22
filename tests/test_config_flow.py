@@ -5,6 +5,7 @@
 """Tests for validators and complete-snapshot config/options flows."""
 
 import asyncio
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -20,14 +21,20 @@ from custom_components.home_ventilation.config_flow import (
 import voluptuous as vol
 
 from custom_components.home_ventilation.const import (
+    CONF_FIRMWARE_FILE,
     CONF_FLOORS,
     CONF_OFFLINE,
     CONF_OTA_PASSWORD,
     CONF_REPOSITORY_URL,
+    CONF_SHA256,
     CONF_USE_MANUAL_IMAGE,
+    CONF_VERSION,
     DOMAIN,
+    STATUS_CHECKSUM_MISMATCH,
+    STATUS_IMAGE_INVALID,
 )
-from fakes import FakeEntry, FakeHass
+from custom_components.home_ventilation.images import ImageStore
+from fakes import FakeEntry, FakeHass, add_upload
 
 
 def test_floor_and_host_validators() -> None:
@@ -74,6 +81,8 @@ def test_initial_schema_requires_password() -> None:
     schema = _initial_schema()
     validated = schema({"floor_id": "ground", "ota_password": "secret"})
     assert validated["floor_id"] == "ground"
+    assert "display_name" not in validated
+    assert all("display_name" not in str(key) for key in schema.schema)
     with pytest.raises(vol.Invalid):
         schema({"floor_id": "ground"})
 
@@ -140,6 +149,61 @@ def test_options_save_is_complete_and_options_stay_empty(tmp_path: Path) -> None
         assert entry.options == {}
         assert len(hass.config_entries.updates) == 1
         assert hass.config_entries.reloads == []
+
+    asyncio.run(run())
+
+
+def test_manual_image_errors_map_to_their_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Separate version, digest, checksum, and file/read form failures."""
+
+    async def run() -> None:
+        entry = FakeEntry(
+            {
+                CONF_FLOORS: [{"floor_id": "ground", "ota_password": "secret"}],
+                CONF_OFFLINE: False,
+                CONF_REPOSITORY_URL: "https://github.com/zwarf12/ha-esp-home-ventilation",
+                CONF_USE_MANUAL_IMAGE: False,
+            }
+        )
+        hass = FakeHass(tmp_path, [entry])
+        data = b"manual-image"
+        valid: dict[str, object] = {
+            CONF_FIRMWARE_FILE: "upload",
+            CONF_VERSION: "2.0.0",
+            CONF_SHA256: hashlib.sha256(data).hexdigest(),
+            CONF_USE_MANUAL_IMAGE: True,
+        }
+
+        async def submit(**changes: object) -> dict[str, str]:
+            flow = HomeVentilationOptionsFlow()
+            flow.hass = hass
+            flow.handler = entry.entry_id
+            flow.flow_id = "options-manual-errors"
+            flow.context = {"source": "options"}
+            result = await flow.async_step_manual_image({**valid, **changes})
+            assert result["type"].value == "form"
+            return result["errors"]
+
+        assert await submit(**{CONF_VERSION: "dev", CONF_SHA256: "malformed"}) == {
+            CONF_VERSION: STATUS_IMAGE_INVALID
+        }
+        assert await submit(**{CONF_SHA256: "malformed"}) == {
+            CONF_SHA256: STATUS_IMAGE_INVALID
+        }
+
+        add_upload(hass, "upload", data, "firmware.bin")
+        assert await submit(**{CONF_SHA256: "0" * 64}) == {
+            CONF_SHA256: STATUS_CHECKSUM_MISMATCH
+        }
+
+        async def fail_read(*args: object, **kwargs: object) -> None:
+            del args, kwargs
+            raise OSError("read failed")
+
+        monkeypatch.setattr(ImageStore, "async_consume_upload", fail_read)
+        assert await submit() == {CONF_FIRMWARE_FILE: STATUS_IMAGE_INVALID}
 
     asyncio.run(run())
 

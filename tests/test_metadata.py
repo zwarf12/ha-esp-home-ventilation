@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from struct import unpack
 
-from custom_components.home_ventilation.const import ERROR_KEYS
+from custom_components.home_ventilation.const import ERROR_KEYS, INTEGRATION_VERSION
 
 ROOT = Path(__file__).parents[1]
 INTEGRATION = ROOT / "custom_components" / "home_ventilation"
@@ -17,6 +17,7 @@ def test_manifest_and_hacs_metadata() -> None:
     manifest = json.loads((INTEGRATION / "manifest.json").read_text())
     assert manifest["domain"] == "home_ventilation"
     assert manifest["version"] == "2.0.0"
+    assert INTEGRATION_VERSION == manifest["version"]
     assert manifest["dependencies"] == ["mqtt", "file_upload"]
     assert manifest["config_flow"] is True
     assert manifest["single_config_entry"] is True
