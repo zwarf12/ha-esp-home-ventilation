@@ -217,10 +217,11 @@ Assistant instance first.
 
 Discovery topics and payload `unique_id`/`object_id` values are derived from the
 floor ID, but registry `entity_id` values are not. Home Assistant generates the
-latter from the device name (`Ventilation <display name>`) and entity name; the
-firmware publishes no `default_entity_id`. This applies to all six firmware MQTT
-entities: Mode, Airflow orientation, Fan level, Fan supply voltage, Online, and
-Fan fault. Before importing the YAML, replace every `YOUR_...` placeholder with
+latter from the device name (`Ventilation <display name>`), entity name, and
+possibly the area name; the firmware publishes no `default_entity_id`. This
+applies to all six firmware MQTT entities: Mode, Airflow orientation, Fan
+level, Fan supply voltage, Online, and Fan fault. Before importing the YAML,
+replace every `YOUR_...` placeholder with
 the actual entity selected under **Settings → Devices & services → Devices →
 the MQTT device → Entities**, or rename the entities in that UI. Do not infer a
 registry ID from `homevent_example_floor_...`; a unique ID, discovery object ID,

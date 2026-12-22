@@ -83,7 +83,8 @@ These discovery topics and their payload `object_id`/`unique_id` values are
 floor-ID-derived; the firmware's object-ID conversion replaces hyphens with
 underscores. They do **not** determine Home Assistant registry `entity_id`
 values. HA generates registry IDs from the device name (`Ventilation <display
-name>`) and entity name, and the firmware publishes no `default_entity_id`.
+name>`), entity name, and possibly the area name, and the firmware publishes no
+`default_entity_id`.
 Look up actual entities under **Settings → Devices & services → Devices → the
 MQTT device → Entities**. The integration's update entity is separate and is
 not one of these firmware-published discovery entities.

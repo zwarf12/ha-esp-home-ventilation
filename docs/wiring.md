@@ -18,7 +18,7 @@ electrical safety requirements.
 | Signal | NodeMCU pin | ESP8266 GPIO | Firmware behavior / caution |
 | --- | --- | --- | --- |
 | Fan speed PWM | D5 | GPIO14 | `PIN_PWM`; 40 kHz, 8-bit duty range 0-255. |
-| A_ON and B_ON | D8 | GPIO15 | `PIN_ON`; tie A_ON and B_ON together. **Active LOW**: LOW = fans on, HIGH = fans off. The boot pull-down can assert fan ON during reset/boot/flashing before `setup()` drives HIGH; isolate the fans. |
+| A_ON and B_ON | D8 | GPIO15 | `PIN_ON`; tie A_ON and B_ON together. **Active LOW**: LOW = fans on, HIGH = fans off. The boot pull-down can assert fan ON during reset/boot/flashing before `setup()` drives HIGH; isolate the fans. Boot-strap pin: must read LOW at reset for normal boot from flash; verify the controller board does not pull D8 HIGH during reset. |
 | Side A direction | D3 | GPIO0 | `PIN_A_DIR`; LOW = side A inwards, HIGH = side A outwards. Boot-strap pin: it must read HIGH at reset. |
 | Side B direction | D0 | GPIO16 | `PIN_B_DIR`; plain digital output, opposite to side A for the selected orientation. |
 | Analog voltage feedback | A0 | A0 | `PIN_V_FB`; divided supply feedback. **Never exceed 3.3 V at A0.** |
@@ -100,8 +100,11 @@ public examples. Re-calibrate after changing the divider or controller.
 ## OFF-first bring-up checklist
 
 1. With power removed, verify common ground, the A0 divider, D8 active-LOW
-   polarity, the D3 boot-strap requirement, and the controller's reset bias and
-   safe state. Keep the fans physically disconnected or their power switched off.
+   polarity, and the controller's reset bias and safe state. D8/GPIO15 must read
+   LOW at reset for normal boot from flash; verify that the controller board
+   does not pull D8 HIGH during reset, because that can prevent normal boot.
+   Also verify the D3/GPIO0 boot-strap requirement. Keep the fans physically
+   disconnected or their power switched off.
 2. During every reset, boot, and flash, keep the fans isolated. After `setup()`
    has run, confirm that D8 is HIGH, PWM duty is zero, and all fans are stopped
    before reconnecting or re-enabling them; repeat this safe-state validation

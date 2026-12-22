@@ -6,23 +6,26 @@ does **not** create a tag or a release.
 ## Version lockstep
 
 Use a strict `vX.Y.Z` tag with no leading zeroes. At the reviewed release
-commit, these six locations must identify the same version:
+commit, FOUR pre-tag source values must identify the same version:
 
 1. The proposed tag, including its leading `v`.
 2. `custom_components/home_ventilation/manifest.json` `version`.
 3. `custom_components/home_ventilation/const.py` `INTEGRATION_VERSION`.
 4. The hard-pinned manifest assertion in `tests/test_metadata.py`.
-5. CI-injected firmware `SW_VERSION`.
-6. Generated `version.txt` in the packaged artifact.
 
-The manifest, integration constant, test pin, injected `SW_VERSION`, and
-generated `version.txt` contain `X.Y.Z` without the leading `v`. The three
-source-file values (manifest, integration constant, and test pin) must be
-bumped together. CI derives `SW_VERSION` and `version.txt` from the tag by
-construction, but does not compare them with the three source-file values.
-Check the packaged `version.txt` and `build-metadata.json` after the build.
-Local firmware builds default to `dev`, so a local binary is not a release
-candidate unless the release build injects the intended version through CI.
+The manifest, integration constant, and test pin contain `X.Y.Z` without the
+leading `v` and must be bumped together. The lockstep script below checks
+these four values before tagging.
+
+CI separately derives TWO artifact values from that tag: firmware `SW_VERSION`
+and generated `version.txt` in the packaged artifact. Both contain `X.Y.Z`
+without the leading `v`. They are aligned with the tag by construction, but
+CI does not compare them with the three source-file values, and their artifact
+verification is possible only AFTER publication. Check the published
+`version.txt` and `build-metadata.json` during post-publication follow-up;
+they are not pre-tag verification gates. Local firmware builds default to
+`dev`, so a local binary is not a release candidate unless the release build
+injects the intended version through CI.
 
 Set the proposed tag and run this check before tagging:
 
@@ -66,11 +69,27 @@ PY
 The first release is **v2.0.0**, and it may be tagged only after documentation
 preparation and final review by the orchestrator/user.
 
-## Preflight: complete everything before tagging
+## Preflight: complete pre-tag checks before tagging
 
-Start from a clean, reviewed `main` at the exact commit to be released. Set
-`PROPOSED_TAG` as above and complete all manual and CI checks in this section
-**before creating or pushing the tag**.
+Start from a clean, reviewed `main` at the exact commit to be released. Before
+starting preflight, capture `REVIEWED_COMMIT` and preserve it in the same shell
+through tagging; never re-derive it from current `HEAD` later. Set `REVIEW_BASE`
+to the commit immediately before the change set under review: normally the
+previous release tag. For a review that began before its change set was
+committed, use the base hash recorded at that review/preflight start; never use
+`REVIEWED_COMMIT` itself as the base. `REVIEW_BASE` must be an ancestor of
+`REVIEWED_COMMIT` so the range below includes every commit requiring review.
+Then run:
+
+```zsh
+REVIEWED_COMMIT="$(git rev-parse HEAD)"
+REVIEW_BASE="${REVIEW_BASE:?set REVIEW_BASE to the review base}"
+test -z "$(git status --porcelain)"
+```
+
+Set `PROPOSED_TAG` as above and complete all applicable manual and CI checks in
+this section **before creating or pushing the tag**. Verification of the two
+CI-derived artifact values occurs after publication as described below.
 
 ### Manual maintainer checks
 
@@ -107,19 +126,20 @@ Start from a clean, reviewed `main` at the exact commit to be released. Set
    the Home Assistant UI; never cross-check them for equality with discovery
    object IDs.
 
-3. Run the following manual diff and tracked-file reviews. Inspect the complete
-   output for accidental private material and confirm that every changed path
-   is intended; these are maintainer reviews, not automated scans:
+3. Run the following manual range-diff and tracked-file reviews. Inspect the
+   complete output for accidental private material, confirm that every changed
+   path is intended, and review every commit listed by the log; these are
+   maintainer reviews, not automated scans:
 
    ```zsh
-   git diff --check
+   git diff --check "$REVIEW_BASE..$REVIEWED_COMMIT"
+   git diff --no-ext-diff "$REVIEW_BASE..$REVIEWED_COMMIT"
+   git log --oneline "$REVIEW_BASE..$REVIEWED_COMMIT"
    git ls-files
-   git diff --no-ext-diff
-   git show --format=fuller --no-ext-diff HEAD
    ```
 
-   After staging, also run `git diff --cached --check` and review the complete
-   `git diff --cached --no-ext-diff` output.
+   The explicit range remains informative from a clean release-commit `HEAD`;
+   no staging step is part of this clean-HEAD preflight.
 
 4. Build the firmware with the pinned NodeMCU V2 FQBN, ESP8266 Arduino core
    3.1.2, MQTT 2.6.0, and SparkFun Qwiic Alphanumeric Display Arduino Library
@@ -127,7 +147,9 @@ Start from a clean, reviewed `main` at the exact commit to be released. Set
 
    ```zsh
    BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-ventilation-build.XXXXXX")"
+   : "${ARDUINO_CLI_CONFIG_FILE:?set ARDUINO_CLI_CONFIG_FILE to the persistent configuration}"
    arduino-cli compile \
+     --config-file "$ARDUINO_CLI_CONFIG_FILE" \
      --fqbn 'esp8266:esp8266:nodemcuv2:eesz=4M2M' \
      --warnings all \
      --build-path "$BUILD_DIR" \
@@ -136,9 +158,9 @@ Start from a clean, reviewed `main` at the exact commit to be released. Set
    rm -rf "$BUILD_DIR"
    ```
 
-   Add `--config-file <path>` when required by the persistent ArduinoCLI
-   configuration. Treat CI's flash, RAM, IRAM, binary-size, and OTA-size gates
-   as authoritative.
+   Set `ARDUINO_CLI_CONFIG_FILE` to the persistent ArduinoCLI configuration
+   path before running the block. Treat CI's flash, RAM, IRAM, binary-size, and
+   OTA-size gates as authoritative.
 
 5. Confirm that no release already exists for the proposed tag and that the
    highest existing non-draft, non-prerelease full release is **strictly lower**
@@ -151,7 +173,7 @@ Start from a clean, reviewed `main` at the exact commit to be released. Set
 Review the check runs for the exact reviewed commit and require all of these to
 pass before tagging:
 
-- **Firmware CI and release / Scan, compile, and check size:** `secrets.h`
+- **Firmware CI and release / Scan, compile, and check size:** secret-file
   rejection, private-brand-token scan, pinned dependency installation, compile,
   and size gates. On a tag event it also validates the strict tag, derives the
   version, and checks that the checkout matches the tagged commit.
@@ -168,13 +190,16 @@ documentation procedure.
 
 ## Tag and automatically publish exactly one reviewed commit
 
-After every pre-tag check passes, confirm that `HEAD` is still the exact
-reviewed commit, then tag it and push only that explicit tag ref:
+After every applicable pre-tag check passes, confirm that `HEAD` is still the
+exact commit captured before preflight, then tag that explicit hash and push
+only that explicit tag ref. The equality test is mandatory: if it fails, stop
+and repeat review/preflight for the new `HEAD`; do not update
+`REVIEWED_COMMIT` to make the test pass.
 
 ```zsh
 test -z "$(git status --porcelain)"
-REVIEWED_COMMIT="$(git rev-parse HEAD)"
-git tag -a "$PROPOSED_TAG" "$REVIEWED_COMMIT" -m "$PROPOSED_TAG"
+test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+git tag -a "$PROPOSED_TAG" -m "$PROPOSED_TAG" "$REVIEWED_COMMIT"
 git push origin "refs/tags/$PROPOSED_TAG" --no-follow-tags
 ```
 
@@ -203,9 +228,11 @@ These steps occur **after publication**; they are not a publication gate:
 
 1. Download the exact published package. From the directory containing the
    assets, run `sha256sum -c firmware.bin.sha256` and verify the version, tag,
-   commit, FQBN, core, library versions, and other metadata. Confirm that the
-   release contains no extra hardware binaries, logs, credentials, photographs,
-   CAD files, or private notes.
+   commit, FQBN, core, library versions, and other metadata. For the TWO
+   CI-derived values, confirm that the published metadata records the intended
+   firmware `SW_VERSION` and that packaged `version.txt` contains the `X.Y.Z`
+   matching the tag. Confirm that the release contains no extra hardware
+   binaries, logs, credentials, photographs, CAD files, or private notes.
 2. Watch the integration's update pollers, installation reports, and user
    feedback for problems that only appear after distribution.
 
