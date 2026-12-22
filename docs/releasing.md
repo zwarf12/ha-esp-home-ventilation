@@ -89,7 +89,10 @@ test -z "$(git status --porcelain)"
 
 Set `PROPOSED_TAG` as above and complete all applicable manual and CI checks in
 this section **before creating or pushing the tag**. Verification of the two
-CI-derived artifact values occurs after publication as described below.
+CI-derived artifact values occurs after publication as described below. The
+tag block below re-validates cleanliness, `HEAD` equality, and nonempty
+variables inside a fail-fast subshell, so a failed check during this capture
+step cannot lead to an unreviewed tag even if a pasted line is missed.
 
 ### Manual maintainer checks
 
@@ -197,11 +200,22 @@ and repeat review/preflight for the new `HEAD`; do not update
 `REVIEWED_COMMIT` to make the test pass.
 
 ```zsh
-test -z "$(git status --porcelain)"
-test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
-git tag -a "$PROPOSED_TAG" -m "$PROPOSED_TAG" "$REVIEWED_COMMIT"
-git push origin "refs/tags/$PROPOSED_TAG" --no-follow-tags
+(
+  set -euo pipefail
+  test -n "$REVIEWED_COMMIT"
+  test -n "$PROPOSED_TAG"
+  test -z "$(git status --porcelain)"
+  test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+  git tag -a "$PROPOSED_TAG" -m "$PROPOSED_TAG" "$REVIEWED_COMMIT"
+  git push origin "refs/tags/$PROPOSED_TAG" --no-follow-tags
+)
 ```
+
+The block runs in a fail-fast subshell (`set -euo pipefail`): if any check or
+command fails — dirty worktree, `HEAD` mismatch, empty variables, an
+existing tag, or a failed push — the subshell stops immediately and no
+later command (in particular no `git push`) runs. Do not paste the lines
+individually without the subshell wrapper.
 
 Never use `git push --tags` and do not push unrelated tags.
 
