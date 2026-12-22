@@ -273,7 +273,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     concurrency:
-      group: release-${{ needs.build.outputs.tag }}
+      group: release-${{ github.repository }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -287,21 +287,40 @@ jobs:
         run: |
           set -euo pipefail
 
-          if release_response="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG}" 2>&1)"; then
+          if release_response="$(gh api --silent "repos/${REPOSITORY}/releases/tags/${TAG}" 2>&1)"; then
             echo "::error::release already exists for this tag - corrections require a new tag"
             exit 1
           else
             release_status=$?
-            if [[ "${release_response%%$'\n'*}" != *"(HTTP 404)"* ]]; then
+            if [[ "$release_response" != "gh: Not Found (HTTP 404)" ]]; then
               printf '%s\n' "$release_response" >&2
               echo "::error::release lookup failed with status $release_status"
               exit "$release_status"
             fi
           fi
 
-          if ! existing_versions="$(
+          if ! releases_response="$(
             gh api --paginate --slurp \
-              "repos/${REPOSITORY}/releases?per_page=100" |
+              "repos/${REPOSITORY}/releases?per_page=100"
+          )"; then
+            echo "::error::failed to list or parse existing releases"
+            exit 1
+          fi
+
+          if ! same_tag_exists="$(
+            printf '%s\n' "$releases_response" |
+              jq -r --arg tag "$TAG" 'add | any(.[]; .tag_name == $tag)'
+          )"; then
+            echo "::error::failed to list or parse existing releases"
+            exit 1
+          fi
+          if [[ "$same_tag_exists" == "true" ]]; then
+            echo "::error::release already exists for this tag - corrections require a new tag"
+            exit 1
+          fi
+
+          if ! existing_versions="$(
+            printf '%s\n' "$releases_response" |
               jq -r '
                 add
                 | .[]
