@@ -1,0 +1,275 @@
+name: Firmware CI and release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Scan, compile, and check size
+    runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.meta.outputs.artifact }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Check out the exact event ref
+        uses: actions/checkout@v7.0.1
+        with:
+          clean: true
+          fetch-depth: 0
+
+      - name: Validate tag and derive version
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Tag must be strict vX.Y.Z semver without leading zeroes: $REF_NAME"
+              exit 1
+            fi
+
+            TAG="$REF_NAME"
+            VERSION="${REF_NAME#v}"
+            TAG_COMMIT="$(git rev-parse "refs/tags/${REF_NAME}^{commit}")"
+
+            if [[ "$(git rev-parse HEAD)" != "$TAG_COMMIT" ]]; then
+              echo "::error::Checkout HEAD does not match $REF_NAME"
+              exit 1
+            fi
+          else
+            TAG=""
+            VERSION=dev
+          fi
+
+          ARTIFACT="firmware-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "artifact=$ARTIFACT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Reject secret files and private brand tokens
+        run: |
+          set -euo pipefail
+
+          SECRET_FILE="$(find . -type f -iname secrets.h -print -quit)"
+          if [[ -n "$SECRET_FILE" ]]; then
+            echo "::error::Forbidden secret file present: $SECRET_FILE"
+            exit 1
+          fi
+
+          # Split literals so this workflow does not match its own scan.
+          pattern='invent''er|invent''a|iv''14'
+          if git grep -l -I -i -E "$pattern" -- .; then
+            echo "::error::Private brand token found in tracked text files"
+            exit 1
+          fi
+
+      - name: Install pinned Arduino CLI
+        uses: arduino/setup-arduino-cli@v2.1.0
+        with:
+          version: 1.6.0
+
+      - name: Install pinned core and libraries
+        run: |
+          set -euo pipefail
+          arduino-cli core update-index \
+            --additional-urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli core install esp8266:esp8266@3.1.2 \
+            --additional-urls https://arduino.esp8266.com/stable/package_esp8266com_index.json
+          arduino-cli lib install \
+            'MQTT@2.6.0' \
+            'SparkFun Qwiic Alphanumeric Display Arduino Library@2.2.11'
+
+      - name: Compile in a clean build directory
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          BUILD_DIR="$(mktemp -d "${RUNNER_TEMP}/home-ventilation-build.XXXXXX")"
+          PACKAGE="$RUNNER_TEMP/home-ventilation-package"
+          DIAGNOSTICS="$RUNNER_TEMP/home-ventilation-diagnostics"
+          COMPILE_LOG="$RUNNER_TEMP/home-ventilation-compile.log"
+
+          rm -rf "$PACKAGE" "$DIAGNOSTICS"
+          mkdir -p "$PACKAGE" "$DIAGNOSTICS"
+
+          {
+            echo "BUILD_DIR=$BUILD_DIR"
+            echo "PACKAGE=$PACKAGE"
+            echo "DIAGNOSTICS=$DIAGNOSTICS"
+            echo "COMPILE_LOG=$COMPILE_LOG"
+          } >> "$GITHUB_ENV"
+
+          arduino-cli compile \
+            --fqbn 'esp8266:esp8266:nodemcuv2:eesz=4M2M' \
+            --warnings all \
+            --build-path "$BUILD_DIR" \
+            --build-property 'compiler.cpp.extra_flags=-DSW_VERSION="'"${VERSION}"'"' \
+            firmware/home_ventilation \
+            2>&1 | tee "$COMPILE_LOG"
+
+      - name: Parse size report, enforce gates, and save ELF map
+        run: |
+          set -euo pipefail
+
+          extract_used() {
+            awk -v prefix="$1" -v limit="$2" '
+              index($0, prefix) == 1 && index($0, "/ " limit " bytes") {
+                for (i = 1; i <= NF; i++) {
+                  if ($i == "used") {
+                    print $(i + 1)
+                    exit
+                  }
+                }
+              }
+            ' "$COMPILE_LOG"
+          }
+
+          FLASH="$(extract_used '. Code in flash' 1048576)"
+          RAM="$(extract_used '. Variables and constants in RAM' 80192)"
+          IRAM="$(extract_used '. Instruction RAM' 65536)"
+
+          for value in "$FLASH" "$RAM" "$IRAM"; do
+            if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+              echo "::error::Missing or unparseable Arduino size metric; failing closed"
+              exit 1
+            fi
+          done
+
+          {
+            grep -E 'Sketch uses|Global variables use|^\. (Variables and constants in RAM|Instruction RAM|Code in flash)' \
+              "$COMPILE_LOG" || true
+            printf 'gate_flash_used=%s gate_flash_limit=1048576\n' "$FLASH"
+            printf 'gate_ram_used=%s gate_ram_limit=80192\n' "$RAM"
+            printf 'gate_iram_total_used=%s gate_iram_total_limit=65536\n' "$IRAM"
+          } > "$DIAGNOSTICS/size-report.txt"
+
+          MAP="$BUILD_DIR/home_ventilation.ino.map"
+          test -s "$MAP"
+          cp "$MAP" "$DIAGNOSTICS/home_ventilation.ino.map"
+
+          status=0
+          if (( FLASH > 1048576 )); then
+            echo "::error::Flash usage $FLASH exceeds 1048576 bytes"
+            status=1
+          fi
+          if (( RAM > 80192 )); then
+            echo "::error::RAM usage $RAM exceeds 80192 bytes"
+            status=1
+          fi
+          if (( IRAM > 65536 )); then
+            echo "::error::Total IRAM usage $IRAM exceeds 65536 bytes"
+            status=1
+          fi
+          exit "$status"
+
+      - name: Package release assets and metadata
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+          FQBN: esp8266:esp8266:nodemcuv2:eesz=4M2M
+        run: |
+          set -euo pipefail
+
+          test -s "$BUILD_DIR/home_ventilation.ino.bin"
+          cp "$BUILD_DIR/home_ventilation.ino.bin" "$PACKAGE/firmware.bin"
+          printf '%s\n' "$VERSION" > "$PACKAGE/version.txt"
+
+          (
+            cd "$PACKAGE"
+            sha256sum firmware.bin > firmware.bin.sha256
+          )
+
+          SHA256="$(awk 'NR == 1 { print $1 }' "$PACKAGE/firmware.bin.sha256")"
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg tag "$TAG" \
+            --arg commit "$COMMIT" \
+            --arg fqbn "$FQBN" \
+            --arg core 'esp8266:esp8266@3.1.2' \
+            --arg mqtt 'MQTT@2.6.0' \
+            --arg display 'SparkFun Qwiic Alphanumeric Display Arduino Library@2.2.11' \
+            --arg sha256 "$SHA256" \
+            '{
+              version: $version,
+              tag: (if $tag == "" then null else $tag end),
+              commit: $commit,
+              fqbn: $fqbn,
+              core: $core,
+              libs: [$mqtt, $display],
+              sha256: $sha256
+            }' > "$PACKAGE/build-metadata.json"
+
+      - name: Upload size report and ELF map
+        if: ${{ always() && steps.meta.outputs.artifact != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact }}-diagnostics
+          path: |
+            ${{ runner.temp }}/home-ventilation-diagnostics/size-report.txt
+            ${{ runner.temp }}/home-ventilation-diagnostics/home_ventilation.ino.map
+          if-no-files-found: warn
+          overwrite: false
+          retention-days: 14
+
+      - name: Upload packaged firmware
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/home-ventilation-package/firmware.bin
+            ${{ runner.temp }}/home-ventilation-package/version.txt
+            ${{ runner.temp }}/home-ventilation-package/firmware.bin.sha256
+            ${{ runner.temp }}/home-ventilation-package/build-metadata.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+
+  release:
+    name: Publish tagged GitHub release
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the exact build package
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: package
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3.1.0
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: ${{ needs.build.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          make_latest: true
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: |
+            package/firmware.bin
+            package/version.txt
+            package/firmware.bin.sha256
+            package/build-metadata.json

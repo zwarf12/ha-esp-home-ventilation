@@ -1,0 +1,56 @@
+# Credentials and local configuration
+**/secrets.h
+**/*.local.h
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+id_rsa*
+id_ed25519*
+
+# Arduino and native build outputs
+build/
+*.bin
+*.elf
+*.hex
+*.map
+*.o
+*.a
+*.d
+
+# Python/tool caches and virtual environments
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Runtime/local state and logs
+.storage/
+*.log
+**/DEV-NOTES.md
+**/PROGRESS.md
+
+# Private workspace tooling; normally outside this clone
+/.container/
+/.local/
+/.vibe
+
+# CAD/3D-print defense-in-depth; allowlist export is primary
+*.FCStd
+*.FCBak
+*.obj
+*.stl
+*.step
+*.stp
+*.3mf
+*.gcode
+
+# Operating-system and editor files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
