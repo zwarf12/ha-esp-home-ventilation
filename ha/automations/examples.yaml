@@ -1,0 +1,25 @@
+# Sanitized examples only. Review entity IDs and enable deliberately in a
+# test Home Assistant instance before using them on real ventilation hardware.
+- alias: Example ventilation fault notification
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.homevent_eg_fault
+      to: "on"
+  actions:
+    - action: persistent_notification.create
+      data:
+        title: Example ventilation fault
+        message: The example floor reports a fan fault; inspect the controller safely.
+  mode: single
+
+- alias: Example scheduled ventilation mode
+  triggers:
+    - trigger: time
+      at: "08:00:00"
+  actions:
+    - action: select.select_option
+      target:
+        entity_id: select.homevent_eg_mode
+      data:
+        option: VENT
+  mode: single

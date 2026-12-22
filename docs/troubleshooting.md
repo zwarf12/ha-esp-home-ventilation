@@ -1,0 +1,131 @@
+# Troubleshooting
+
+Use sanitized values when asking for help. Do not publish serial transcripts,
+configuration backups, credentials, or firmware binaries.
+
+## Update not offered
+
+- A lightweight 404 before the first tagged release, including a pre-v2.0.0
+  installation, is normal. It clears the candidate and does not stop later
+  polling.
+- **Offline** mode means zero repository contact and cancels polling and
+  in-flight requests. No installation is permitted while it is enabled.
+- Repository candidates must be non-draft, non-prerelease strict `vX.Y.Z`
+  releases with exactly the required version, tag, metadata, FQBN, core, size,
+  asset, and SHA-256 checks. The four assets are `firmware.bin`, `version.txt`,
+  `firmware.bin.sha256`, and `build-metadata.json`. The image is checked again
+  immediately before OTA.
+- A manual image requires both a strict target version and the expected bare
+  64-character SHA-256. A binary without trusted metadata is not sufficient;
+  an invalid or missing manual image never falls back to a repository image.
+- Check that the installed version is strictly older than the candidate and
+  that the floor has a valid node snapshot. Repository rate limits and offline
+  mode can also explain the absence of an offer.
+
+## OTA deferral, authentication, and timeouts
+
+Installation uses fresh MQTT probes, not cached values. The mode must be
+exactly **OFF** and the online state exactly **online** immediately before the
+client is constructed. The ESP listener is started only while provisioned,
+network-ready, and in OFF. A push attempted in VENT or COOL therefore gets no
+listener response and times out; the integration defers rather than forcing a
+flash while fans are running.
+
+The integration makes one explicit push and has no automatic retry or reflash
+path. After correcting the cause, perform one new user-initiated retry; that
+action repeats the fresh probes. Post-flash verification waits up to **120
+seconds** for a new **LIVE** node message containing the target version. A
+retained replay does not verify an installation, and a wrong-version live
+message does not end the verification window early.
+
+OTA requires the per-floor password. A mismatch can produce an authentication
+failure; confirm that the same strong unique password is configured on the ESP
+and in the integration without printing it. Provisioning password changes on
+the ESP require a reboot. ArduinoOTA challenge-response also permits offline
+password guessing, so protect the network and rotate credentials after suspected
+disclosure.
+
+## Reverse TCP, UDP, firewall, and hosting
+
+ArduinoOTA uses **UDP 8266** for discovery/negotiation and a **reverse TCP**
+connection from the ESP to the Home Assistant host for the transfer. Check:
+
+1. That the ESP and HA host can route to one another and that the host firewall
+   permits the ephemeral reverse connection.
+2. That UDP 8266 is not blocked or already unavailable on the ESP. The firmware
+   retries a failed listener once per 60 seconds while all OTA gates remain
+   open.
+3. That HAOS or host networking is used where possible. A **Docker bridge**
+   network can apply NAT that prevents the ESP from reaching the container's
+   route-selected address, resulting in an OTA timeout.
+4. The floor's `host_override` when addressing must be fixed. A configured host
+   override takes precedence over MQTT-derived addressing and uses port 8266;
+   it also disables MQTT-derived address updates for installation on that floor.
+   Without an override, a broker publisher can influence the advertised endpoint.
+
+## MQTT discovery, ACLs, and availability
+
+Check broker ACLs for both publishing and subscribing, then inspect retained
+topics with a sanitized MQTT client. For floor ID `eg`, the firmware publishes
+these exact MQTT discovery configuration topics:
+
+```text
+homeassistant/select/homevent_eg_mode/config
+homeassistant/select/homevent_eg_orient/config
+homeassistant/select/homevent_eg_level/config
+homeassistant/sensor/homevent_eg_volt/config
+homeassistant/binary_sensor/homevent_eg_online/config
+homeassistant/binary_sensor/homevent_eg_fault/config
+```
+
+The corresponding entity IDs are `select.homevent_eg_mode`,
+`select.homevent_eg_orient`, `select.homevent_eg_level`,
+`sensor.homevent_eg_volt`, `binary_sensor.homevent_eg_online`, and
+`binary_sensor.homevent_eg_fault`. The firmware's object-ID conversion replaces
+hyphens with underscores; for example, floor `floor-1` uses the prefix
+`homevent_floor_1`. The integration's update entity is separate and is not one
+of these firmware-published discovery entities.
+
+Inspect `homevent/eg/state/#`, especially retained `state/mode`, `state/level`,
+`state/orientation`, `state/voltage`, `state/fault`, and `state/node`. The
+retained node JSON contains `floor_id`, `sw_version`, `ip`, `ota_port`, and
+`hostname`. `state/online` carries `online`/`offline`, including the LWT
+`offline` value. Stale retained discovery or state can survive a changed floor
+ID; remove only the specifically identified stale topics after confirming the
+new configuration. **MQTT discovery** also depends on the Home Assistant MQTT
+integration being enabled and connected to the same broker.
+
+## Display and local input
+
+The HT16K33 display blanks after **30 seconds** without local button or rotary
+input, when the main loop next services it. The first input while blank only
+wakes the display and is consumed. A rotary-triggered wake has a **500 ms**
+guard so contact bounce does not immediately change the level. MQTT commands,
+serial commands, and VENT activity do not wake the display or reset this timer.
+Blocking work, including OTA transfers, can postpone display servicing and
+blanking; input edges occurring while the loop is blocked are not latched.
+
+If the display remains blank, check D2/GPIO4 SDA, D1/GPIO5 SCL, power, ground,
+and the display address/module, then use `STATUS` to see whether the firmware
+detected it. A missing display does not stop fan control.
+
+## Voltage, faults, and calibration
+
+A0 must remain at or below 3.3 V; never connect raw 12 V to it. Compare the
+reported voltage with a trusted meter and calibrate `VOLTAGE_PER_COUNT` per
+unit using the procedure in [wiring and calibration](wiring.md). The firmware
+uses `FAULT_VOLTAGE 8.0f`: a fault is raised when a non-OFF mode reports less
+than 8.0 V. Check the divider, supply under load, controller connections, and
+calibration before treating a fault as a fan failure. Voltage sampling and
+fault publication occur while MQTT is connected.
+
+## Serial provisioning and reboot failures
+
+Use 57600 baud and one correctly quoted command per line. `SET` and `REBOOT`
+require OFF; a successful `SET` stops network services and requires a reboot.
+`CONFIG` masks passwords, so use `STATUS` and `CONFIG` to identify missing or
+corrupt groups without exposing secrets. If configuration is corrupt or boot
+requests it, use `FACTORY_RESET CONFIRM` while OFF, then provision all four
+groups again. This is a logical wipe, not secure flash erasure. If the problem
+persists, check USB power/serial settings and perform a controlled full-chip
+erase and reflash rather than repeatedly rebooting an active fan installation.

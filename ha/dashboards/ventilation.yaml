@@ -1,0 +1,22 @@
+# Sanitized Lovelace example for floor ID "eg".
+# Review entity IDs against the actual MQTT discovery and entity registry.
+views:
+  - title: Example floor
+    path: example-floor
+    cards:
+      - type: entities
+        title: Example floor
+        entities:
+          - entity: select.homevent_eg_mode
+          - entity: select.homevent_eg_level
+          - entity: select.homevent_eg_orient
+          - entity: sensor.homevent_eg_volt
+          - entity: binary_sensor.homevent_eg_online
+          - entity: binary_sensor.homevent_eg_fault
+          # Documented example registry alias only; the firmware does not
+          # publish this update entity. The integration unique_id is
+          # homevent_eg_firmware_update, but _attr_has_entity_name=True means
+          # Home Assistant controls the actual registry entity_id. Select the
+          # actual update entity or rename it to this alias; unique_id and
+          # entity_id are not interchangeable.
+          - entity: update.homevent_eg_firmware_update
