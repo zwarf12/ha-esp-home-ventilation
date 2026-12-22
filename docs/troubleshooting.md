@@ -66,28 +66,31 @@ connection from the ESP to the Home Assistant host for the transfer. Check:
 ## MQTT discovery, ACLs, and availability
 
 Check broker ACLs for both publishing and subscribing, then inspect retained
-topics with a sanitized MQTT client. For floor ID `eg`, the firmware publishes
-these exact MQTT discovery configuration topics:
+topics with a sanitized MQTT client. For the fictitious floor ID
+`example-floor`, the firmware publishes these exact MQTT discovery
+configuration topics:
 
 ```text
-homeassistant/select/homevent_eg_mode/config
-homeassistant/select/homevent_eg_orient/config
-homeassistant/select/homevent_eg_level/config
-homeassistant/sensor/homevent_eg_volt/config
-homeassistant/binary_sensor/homevent_eg_online/config
-homeassistant/binary_sensor/homevent_eg_fault/config
+homeassistant/select/homevent_example_floor_mode/config
+homeassistant/select/homevent_example_floor_orient/config
+homeassistant/select/homevent_example_floor_level/config
+homeassistant/sensor/homevent_example_floor_volt/config
+homeassistant/binary_sensor/homevent_example_floor_online/config
+homeassistant/binary_sensor/homevent_example_floor_fault/config
 ```
 
-The corresponding entity IDs are `select.homevent_eg_mode`,
-`select.homevent_eg_orient`, `select.homevent_eg_level`,
-`sensor.homevent_eg_volt`, `binary_sensor.homevent_eg_online`, and
-`binary_sensor.homevent_eg_fault`. The firmware's object-ID conversion replaces
-hyphens with underscores; for example, floor `floor-1` uses the prefix
-`homevent_floor_1`. The integration's update entity is separate and is not one
-of these firmware-published discovery entities.
+These discovery topics and their payload `object_id`/`unique_id` values are
+floor-ID-derived; the firmware's object-ID conversion replaces hyphens with
+underscores. They do **not** determine Home Assistant registry `entity_id`
+values. HA generates registry IDs from the device name (`Ventilation <display
+name>`) and entity name, and the firmware publishes no `default_entity_id`.
+Look up actual entities under **Settings → Devices & services → Devices → the
+MQTT device → Entities**. The integration's update entity is separate and is
+not one of these firmware-published discovery entities.
 
-Inspect `homevent/eg/state/#`, especially retained `state/mode`, `state/level`,
-`state/orientation`, `state/voltage`, `state/fault`, and `state/node`. The
+Inspect `homevent/example-floor/state/#`, especially retained `state/mode`,
+`state/level`, `state/orientation`, `state/voltage`, `state/fault`, and
+`state/node`. The
 retained node JSON contains `floor_id`, `sw_version`, `ip`, `ota_port`, and
 `hostname`. `state/online` carries `online`/`offline`, including the LWT
 `offline` value. Stale retained discovery or state can survive a changed floor

@@ -51,17 +51,22 @@ checks, and per-controller adjustment procedure.
 
 The integration alone makes HTTPS downloads from tagged GitHub releases when
 update discovery is enabled. ArduinoOTA uses UDP port 8266 and a reverse TCP
-connection from the ESP to the Home Assistant host. On the network, the ESP
-talks only to the MQTT broker in normal operation: there is no internet
-connection and no HTTP pull updater.
+connection from the ESP to the Home Assistant host. In normal operation,
+application telemetry and commands use the **configured MQTT broker**, and the
+ESP has no HTTP pull updater; ArduinoOTA also generates reverse-TCP traffic.
+The firmware does **not** enforce local-only or no-internet isolation: it joins
+the configured Wi-Fi network and connects to the configured MQTT host. Any such
+isolation must be implemented externally through network configuration,
+firewalls, and broker ACLs.
 
 ## Installation
 
 1. Install **Home Assistant 2026.11.0 or later**, with the existing **Home
    Assistant MQTT integration** connected to a working broker.
-2. Install this repository through HACS from
-   `https://github.com/zwarf12/ha-esp-home-ventilation`, then restart Home
-   Assistant.
+2. In **HACS**, open **⋮ → Custom repositories**, enter
+   `https://github.com/zwarf12/ha-esp-home-ventilation`, select category
+   **Integration**, and choose **Add**. Then find **Home Ventilation** in the
+   HACS integration list, install it, and restart Home Assistant.
 3. Add one singleton `home_ventilation` integration entry. It can contain any
    number of floors. Each floor needs its own OTA password; a display name and
    a host override are optional. Discovered but unconfigured nodes remain
@@ -204,18 +209,30 @@ behavior, calibration, and serial recovery.
 
 ## Home Assistant examples
 
-Sanitized examples for floor ID `eg` are provided in
+Sanitized examples for the fictitious floor ID `example-floor` are provided in
 [`ha/dashboards/ventilation.yaml`](ha/dashboards/ventilation.yaml) and
 [`ha/automations/examples.yaml`](ha/automations/examples.yaml). Review the
-entity IDs and enable the automation examples deliberately in a test Home
+placeholders and enable the automation examples deliberately in a test Home
 Assistant instance first.
 
-The dashboard's `update.homevent_eg_firmware_update` row is a **documented
-example registry alias**, not an entity published by the firmware. The
-source-backed integration unique ID is `homevent_eg_firmware_update`, but the
-entity uses `_attr_has_entity_name=True`; Home Assistant controls its actual
-registry `entity_id`. Select the actual update entity in the UI or rename it to
-the example alias. A unique ID and an entity ID are not interchangeable.
+Discovery topics and payload `unique_id`/`object_id` values are derived from the
+floor ID, but registry `entity_id` values are not. Home Assistant generates the
+latter from the device name (`Ventilation <display name>`) and entity name; the
+firmware publishes no `default_entity_id`. This applies to all six firmware MQTT
+entities: Mode, Airflow orientation, Fan level, Fan supply voltage, Online, and
+Fan fault. Before importing the YAML, replace every `YOUR_...` placeholder with
+the actual entity selected under **Settings → Devices & services → Devices →
+the MQTT device → Entities**, or rename the entities in that UI. Do not infer a
+registry ID from `homevent_example_floor_...`; a unique ID, discovery object ID,
+and entity ID are not interchangeable.
+
+The dashboard's firmware-update row is commented out because the integration,
+not the firmware, provides that entity and its registry ID is also
+installation-specific. The source-backed integration unique ID is
+`homevent_example_floor_firmware_update`, but the entity uses
+`_attr_has_entity_name=True`; Home Assistant controls its actual registry
+`entity_id`. To enable the row, select the actual update entity in the UI (or
+rename it), replace `update.YOUR_FIRMWARE_UPDATE_ENTITY`, and uncomment the row.
 
 ## License and development notice
 

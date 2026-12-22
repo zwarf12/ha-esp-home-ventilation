@@ -1,5 +1,8 @@
-# Sanitized Lovelace example for floor ID "eg".
-# Review entity IDs against the actual MQTT discovery and entity registry.
+# Sanitized Lovelace example for fictitious floor ID "example-floor".
+# Discovery object IDs/unique IDs use homevent_example_floor; registry entity
+# IDs do not. Before import, replace every YOUR_... placeholder with the actual
+# entity selected in the HA UI: Settings -> Devices & services -> Devices ->
+# the MQTT device -> Entities, or rename the entities there.
 views:
   - title: Example floor
     path: example-floor
@@ -7,16 +10,16 @@ views:
       - type: entities
         title: Example floor
         entities:
-          - entity: select.homevent_eg_mode
-          - entity: select.homevent_eg_level
-          - entity: select.homevent_eg_orient
-          - entity: sensor.homevent_eg_volt
-          - entity: binary_sensor.homevent_eg_online
-          - entity: binary_sensor.homevent_eg_fault
-          # Documented example registry alias only; the firmware does not
-          # publish this update entity. The integration unique_id is
-          # homevent_eg_firmware_update, but _attr_has_entity_name=True means
-          # Home Assistant controls the actual registry entity_id. Select the
-          # actual update entity or rename it to this alias; unique_id and
-          # entity_id are not interchangeable.
-          - entity: update.homevent_eg_firmware_update
+          - entity: select.YOUR_MODE_ENTITY
+          - entity: select.YOUR_FAN_LEVEL_ENTITY
+          - entity: select.YOUR_AIRFLOW_ORIENTATION_ENTITY
+          - entity: sensor.YOUR_FAN_SUPPLY_VOLTAGE_ENTITY
+          - entity: binary_sensor.YOUR_ONLINE_ENTITY
+          - entity: binary_sensor.YOUR_FAN_FAULT_ENTITY
+          # Firmware-update row intentionally disabled for paste-import. The
+          # integration (not the firmware) provides this entity. Its unique_id
+          # is homevent_example_floor_firmware_update, but HA controls the
+          # registry entity_id from device/entity naming. Select the actual
+          # update entity in the UI (or rename it), replace the placeholder,
+          # and only then uncomment this row:
+          # - entity: update.YOUR_FIRMWARE_UPDATE_ENTITY

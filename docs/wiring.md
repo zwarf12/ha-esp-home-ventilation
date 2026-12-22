@@ -4,16 +4,21 @@
 
 Disconnect power before changing wiring. Keep the controller in **OFF** during
 bring-up, and verify output polarity with the fans disconnected before applying
-power. The NodeMCU, controller board, display, and 12 V system must share a
-common ground. Do not use this document as a substitute for the controller
-board's electrical ratings or local electrical safety requirements.
+power. **Software OFF does not cover reset, boot, or flashing:** the GPIO15/D8
+boot pull-down can present the active-LOW fan-ON level before `setup()` drives
+D8 HIGH and sets PWM to zero. Physically disconnect the fans or switch off their
+power during every reset/boot/flashing interval; reconnect or re-enable them
+only after D8 HIGH and zero PWM have been verified. The NodeMCU, controller
+board, display, and 12 V system must share a common ground. Do not use this
+document as a substitute for the controller board's electrical ratings or local
+electrical safety requirements.
 
 ## Verified NodeMCU V2 pin map
 
 | Signal | NodeMCU pin | ESP8266 GPIO | Firmware behavior / caution |
 | --- | --- | --- | --- |
 | Fan speed PWM | D5 | GPIO14 | `PIN_PWM`; 40 kHz, 8-bit duty range 0-255. |
-| A_ON and B_ON | D8 | GPIO15 | `PIN_ON`; tie A_ON and B_ON together. **Active LOW**: LOW = fans on, HIGH = fans off. |
+| A_ON and B_ON | D8 | GPIO15 | `PIN_ON`; tie A_ON and B_ON together. **Active LOW**: LOW = fans on, HIGH = fans off. The boot pull-down can assert fan ON during reset/boot/flashing before `setup()` drives HIGH; isolate the fans. |
 | Side A direction | D3 | GPIO0 | `PIN_A_DIR`; LOW = side A inwards, HIGH = side A outwards. Boot-strap pin: it must read HIGH at reset. |
 | Side B direction | D0 | GPIO16 | `PIN_B_DIR`; plain digital output, opposite to side A for the selected orientation. |
 | Analog voltage feedback | A0 | A0 | `PIN_V_FB`; divided supply feedback. **Never exceed 3.3 V at A0.** |
@@ -95,9 +100,12 @@ public examples. Re-calibrate after changing the divider or controller.
 ## OFF-first bring-up checklist
 
 1. With power removed, verify common ground, the A0 divider, D8 active-LOW
-   polarity, and the D3 boot-strap requirement.
-2. Start in OFF and confirm that D8 is HIGH, PWM duty is zero, and all fans are
-   stopped.
+   polarity, the D3 boot-strap requirement, and the controller's reset bias and
+   safe state. Keep the fans physically disconnected or their power switched off.
+2. During every reset, boot, and flash, keep the fans isolated. After `setup()`
+   has run, confirm that D8 is HIGH, PWM duty is zero, and all fans are stopped
+   before reconnecting or re-enabling them; repeat this safe-state validation
+   after each reset.
 3. Test direction outputs and orientation in a safe, low-speed setup; verify
    that A_IN/B_IN produce the intended airflow and that direction changes have
    a power-off gap.

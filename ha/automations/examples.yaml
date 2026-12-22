@@ -1,9 +1,15 @@
-# Sanitized examples only. Review entity IDs and enable deliberately in a
-# test Home Assistant instance before using them on real ventilation hardware.
+# Sanitized YAML-only examples for fictitious floor ID "example-floor".
+# Replace every YOUR_... placeholder with the actual entity selected in the HA
+# UI: Settings -> Devices & services -> Devices -> the MQTT device -> Entities,
+# or rename the entities there. Review and enable deliberately in a test HA
+# instance before using these examples on real ventilation hardware.
+# These examples intentionally have no id: keys and are not directly UI-editable.
+# Before editing in the UI, give each a unique id: or duplicate and save it
+# through the UI; do not reuse an id from another automation.
 - alias: Example ventilation fault notification
   triggers:
     - trigger: state
-      entity_id: binary_sensor.homevent_eg_fault
+      entity_id: binary_sensor.YOUR_FAN_FAULT_ENTITY
       to: "on"
   actions:
     - action: persistent_notification.create
@@ -19,7 +25,7 @@
   actions:
     - action: select.select_option
       target:
-        entity_id: select.homevent_eg_mode
+        entity_id: select.YOUR_MODE_ENTITY
       data:
         option: VENT
   mode: single
