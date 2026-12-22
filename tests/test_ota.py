@@ -23,7 +23,7 @@ from custom_components.home_ventilation.ota import (
 pytestmark = pytest.mark.loopback
 
 
-def test_progress_parser_never_invents_ack_progress() -> None:
+def test_progress_parser_never_fabricates_ack_progress() -> None:
     """Coalesced and pathological digits never display false or early 100%."""
     values: list[int] = []
     parser = _ReturnStreamParser(1_000_000, values.append)
