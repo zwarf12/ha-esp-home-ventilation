@@ -1,0 +1,4 @@
+homeassistant==2026.12.3
+paho-mqtt==2.1.0
+pytest==9.0.2
+PyYAML==6.0.3

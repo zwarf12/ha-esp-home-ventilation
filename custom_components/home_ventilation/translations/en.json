@@ -1,0 +1,106 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add the first ventilation floor",
+        "description": "One singleton entry will be created. More floors can be added in options.",
+        "data": {
+          "floor_id": "Floor ID",
+          "ota_password": "OTA password",
+          "display_name": "Display name (optional)",
+          "host_override": "Host override (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_floor_id": "Use 1–32 lowercase letters, digits, or single hyphens.",
+      "invalid_ota_password": "The OTA password must contain 1–64 characters.",
+      "invalid_display_name": "The display name must not exceed 64 characters.",
+      "invalid_host_override": "Enter a valid host name or IPv4 address without a port.",
+      "image_invalid": "The configuration is invalid."
+    },
+    "abort": {
+      "already_configured": "Home Ventilation is already configured.",
+      "single_instance_allowed": "Only one Home Ventilation entry is allowed."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Home Ventilation options",
+        "menu_options": {
+          "floors": "Add, edit, or remove a floor",
+          "settings": "Offline and release settings",
+          "manual_image": "Upload a manual firmware image"
+        }
+      },
+      "floors": {
+        "title": "Floor configuration",
+        "description": "Configured floors: {floors}. Discovered unconfigured floors: {discovered}. Leave the password blank while editing to keep the existing password.",
+        "data": {
+          "floor_id": "Floor ID",
+          "ota_password": "OTA password (blank keeps the existing password)",
+          "display_name": "Display name (optional)",
+          "host_override": "Host override (optional)",
+          "remove_floor": "Remove this floor"
+        }
+      },
+      "settings": {
+        "title": "Integration settings",
+        "data": {
+          "offline": "Offline mode (zero repository contact)",
+          "repository_url": "GitHub repository URL",
+          "use_manual_image": "Use the manual image instead of releases"
+        }
+      },
+      "manual_image": {
+        "title": "Manual firmware image",
+        "description": "The version and SHA-256 are required metadata. Validation completes before a known-good image is replaced.",
+        "data": {
+          "firmware_file": "Firmware .bin file",
+          "version": "Strict target version (X.Y.Z)",
+          "sha256": "Expected SHA-256 (64 lowercase hex characters)",
+          "use_manual_image": "Select the manual image after upload"
+        }
+      }
+    },
+    "error": {
+      "invalid_floor_id": "Use 1–32 lowercase letters, digits, or single hyphens.",
+      "invalid_ota_password": "The OTA password must contain 1–64 characters.",
+      "invalid_display_name": "The display name must not exceed 64 characters.",
+      "invalid_host_override": "Enter a valid host name or IPv4 address without a port.",
+      "invalid_repository_url": "Use an HTTPS github.com/owner/repo URL without extra path components.",
+      "unknown_floor": "The floor to remove is not configured.",
+      "image_invalid": "The image or its metadata is invalid.",
+      "checksum_mismatch": "The image SHA-256 does not match.",
+      "image_too_large": "The image is empty or exceeds 1043456 bytes."
+    }
+  },
+  "entity": {
+    "update": {
+      "firmware_update": {
+        "name": "Firmware update"
+      }
+    }
+  },
+  "exceptions": {
+    "deferred_mode": {"message": "Installation was deferred because floor {floor_id} is not exactly OFF."},
+    "deferred_offline": {"message": "Installation was deferred because the integration or floor {floor_id} is offline."},
+    "probe_timeout": {"message": "A fresh retained MQTT probe for floor {floor_id} timed out."},
+    "offline": {"message": "Repository contact is unavailable or disabled."},
+    "ota_endpoint_unknown": {"message": "No current OTA endpoint is known for floor {floor_id}."},
+    "version_not_newer": {"message": "The selected image is not strictly newer for floor {floor_id}."},
+    "version_unknown": {"message": "The installed version for floor {floor_id} is unknown or invalid."},
+    "image_invalid": {"message": "The selected firmware image or metadata is invalid."},
+    "checksum_mismatch": {"message": "The firmware SHA-256 verification failed."},
+    "image_too_large": {"message": "The firmware image is empty or exceeds 1043456 bytes."},
+    "ota_auth_failed": {"message": "The device rejected OTA authentication for floor {floor_id}."},
+    "ota_timeout": {"message": "OTA communication with floor {floor_id} timed out."},
+    "ota_connect_failed": {"message": "The reverse OTA connection for floor {floor_id} failed."},
+    "ota_device_error": {"message": "The device rejected the OTA update for floor {floor_id}."},
+    "ota_protocol_error": {"message": "The device returned an invalid OTA response for floor {floor_id}."},
+    "ota_transfer_failed": {"message": "The OTA transfer failed for floor {floor_id}; no automatic retry will occur."},
+    "verification_timeout": {"message": "No changed target-version node message arrived for floor {floor_id} within 120 seconds."},
+    "verification_version_mismatch": {"message": "The changed node message for floor {floor_id} did not report the target version."}
+  }
+}

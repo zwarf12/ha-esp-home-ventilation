@@ -1,0 +1,14 @@
+{
+  "domain": "home_ventilation",
+  "name": "Home Ventilation",
+  "codeowners": ["@zwarf12"],
+  "config_flow": true,
+  "dependencies": ["mqtt", "file_upload"],
+  "documentation": "https://github.com/zwarf12/ha-esp-home-ventilation",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/zwarf12/ha-esp-home-ventilation/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "2.0.0"
+}
