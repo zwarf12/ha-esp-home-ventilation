@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+from struct import unpack
 
 from custom_components.home_ventilation.const import ERROR_KEYS
 
@@ -27,6 +28,13 @@ def test_manifest_and_hacs_metadata() -> None:
         "homeassistant": "2026.11.0",
         "render_readme": True,
     }
+
+
+def test_hacs_brand_icon() -> None:
+    """Provide the local 256px icon required by the HACS brands validator."""
+    data = (INTEGRATION / "brand" / "icon.png").read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert unpack(">II", data[16:24]) == (256, 256)
 
 
 def test_translation_coverage_and_sync() -> None:
