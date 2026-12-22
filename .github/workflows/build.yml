@@ -73,9 +73,15 @@ jobs:
 
           # Split literals so this workflow does not match its own scan.
           pattern='invent''er|invent''a|iv''14'
-          if git grep -l -I -i -E "$pattern" -- .; then
-            echo "::error::Private brand token found in tracked text files"
+          if git grep -l -a -i -E "$pattern" -- .; then
+            echo "::error::Private brand token found in tracked files"
             exit 1
+          else
+            scan_status=$?
+            if [[ "$scan_status" -ne 1 ]]; then
+              echo "::error::scan failed with status $scan_status"
+              exit "$scan_status"
+            fi
           fi
 
       - name: Install pinned Arduino CLI
@@ -143,6 +149,10 @@ jobs:
           FLASH="$(extract_used '. Code in flash' 1048576)"
           RAM="$(extract_used '. Variables and constants in RAM' 80192)"
           IRAM="$(extract_used '. Instruction RAM' 65536)"
+          if ! BIN_SIZE="$(stat -c %s "$BUILD_DIR/home_ventilation.ino.bin")"; then
+            echo "::error::Unable to determine firmware binary size"
+            exit 1
+          fi
 
           for value in "$FLASH" "$RAM" "$IRAM"; do
             if [[ ! "$value" =~ ^[0-9]+$ ]]; then
@@ -151,12 +161,18 @@ jobs:
             fi
           done
 
+          if [[ ! "$BIN_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Firmware binary size is not a positive integer: $BIN_SIZE"
+            exit 1
+          fi
+
           {
             grep -E 'Sketch uses|Global variables use|^\. (Variables and constants in RAM|Instruction RAM|Code in flash)' \
               "$COMPILE_LOG" || true
             printf 'gate_flash_used=%s gate_flash_limit=1048576\n' "$FLASH"
             printf 'gate_ram_used=%s gate_ram_limit=80192\n' "$RAM"
             printf 'gate_iram_total_used=%s gate_iram_total_limit=65536\n' "$IRAM"
+            printf 'gate_bin_size=%s gate_bin_limit=1048576 gate_ota_limit=1043456\n' "$BIN_SIZE"
           } > "$DIAGNOSTICS/size-report.txt"
 
           MAP="$BUILD_DIR/home_ventilation.ino.map"
@@ -174,6 +190,14 @@ jobs:
           fi
           if (( IRAM > 65536 )); then
             echo "::error::Total IRAM usage $IRAM exceeds 65536 bytes"
+            status=1
+          fi
+          if (( BIN_SIZE > 1048576 )); then
+            echo "::error::Firmware binary size $BIN_SIZE exceeds 1048576 bytes"
+            status=1
+          fi
+          if (( BIN_SIZE > 1043456 )); then
+            echo "::error::Firmware binary size $BIN_SIZE exceeds OTA limit 1043456 bytes (1019 KiB)"
             status=1
           fi
           exit "$status"
@@ -248,9 +272,68 @@ jobs:
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ needs.build.outputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
+      - name: Preflight release tag and version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if release_response="$(gh api "repos/${REPOSITORY}/releases/tags/${TAG}" 2>&1)"; then
+            echo "::error::release already exists for this tag - corrections require a new tag"
+            exit 1
+          else
+            release_status=$?
+            if [[ "${release_response%%$'\n'*}" != *"(HTTP 404)"* ]]; then
+              printf '%s\n' "$release_response" >&2
+              echo "::error::release lookup failed with status $release_status"
+              exit "$release_status"
+            fi
+          fi
+
+          if ! existing_versions="$(
+            gh api --paginate --slurp \
+              "repos/${REPOSITORY}/releases?per_page=100" |
+              jq -r '
+                add
+                | .[]
+                | select(.draft == false and .prerelease == false)
+                | .tag_name
+                | select(test("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))
+                | ltrimstr("v")
+              '
+          )"; then
+            echo "::error::failed to list or parse existing releases"
+            exit 1
+          fi
+
+          highest_existing="$(
+            printf '%s\n' "$existing_versions" |
+              sed '/^$/d' |
+              sort -V |
+              tail -n 1
+          )"
+
+          if [[ -n "$highest_existing" ]]; then
+            highest_after_sort="$(
+              printf '%s\n' "$highest_existing" "$VERSION" |
+                sort -V |
+                tail -n 1
+            )"
+            if [[ "$highest_existing" == "$VERSION" || "$highest_after_sort" != "$VERSION" ]]; then
+              echo "::error::highest existing release $highest_existing is not strictly lower than incoming $VERSION"
+              exit 1
+            fi
+          fi
+
       - name: Download the exact build package
         uses: actions/download-artifact@v8.0.2
         with:

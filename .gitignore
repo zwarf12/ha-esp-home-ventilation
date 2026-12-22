@@ -1,8 +1,16 @@
 # Credentials and local configuration
-**/secrets.h
+**/[sS][eE][cC][rR][eE][tT][sS].[hH]
+**/[sS][eE][cC][rR][eE][tT][sS].[hH][pP][pP]
 **/*.local.h
 **/.env
 **/.env.*
+**/credentials.yaml
+**/credentials.yml
+**/credentials.json
+**/.envrc
+**/.netrc
+**/.npmrc
+**/local.properties
 **/*.pem
 **/*.key
 id_rsa*
@@ -39,14 +47,14 @@ venv/
 /.vibe
 
 # CAD/3D-print defense-in-depth; allowlist export is primary
-*.FCStd
-*.FCBak
-*.obj
-*.stl
-*.step
-*.stp
-*.3mf
-*.gcode
+*.[fF][cC][sS][tT][dD]
+*.[fF][cC][bB][aA][kK]
+*.[oO][bB][jJ]
+*.[sS][tT][lL]
+*.[sS][tT][eE][pP]
+*.[sS][tT][pP]
+*.3[mM][fF]
+*.[gG][cC][oO][dD][eE]
 
 # Operating-system and editor files
 .DS_Store
