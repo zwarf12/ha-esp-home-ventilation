@@ -135,7 +135,8 @@ device.
 ### Release and manual-image options
 
 - **Offline** disables all repository contact and cancels the poller and
-  in-flight requests. No install is permitted while offline mode is enabled.
+  in-flight repository requests. An already-active OTA install may finish;
+  no new install is permitted while offline mode is enabled.
 - **Repository URL** must be an HTTPS `github.com/owner/repo` URL. The default
   is `zwarf12/ha-esp-home-ventilation`. A lightweight `version.txt` request is
   made every six hours with up to five minutes of jitter. The full release API

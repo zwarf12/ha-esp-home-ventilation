@@ -171,9 +171,18 @@ class IntegrationRuntime:
             return None
         return self._manual_error
 
-    async def async_request_reload(self) -> None:
+    async def async_request_reload(self, snapshot: dict[str, Any]) -> None:
         """Reload now, or coalesce one reload after all active installs finish."""
         self._reload_pending = True
+        if (
+            snapshot.get(CONF_OFFLINE, False)
+            or snapshot.get(CONF_USE_MANUAL_IMAGE, False)
+            or snapshot.get(CONF_REPOSITORY_URL, DEFAULT_REPOSITORY_URL)
+            != self.snapshot[CONF_REPOSITORY_URL]
+        ):
+            # Stop old-repository contact before deferring; the reloaded runtime
+            # alone decides whether and when a replacement poller may start.
+            await self.poller.async_set_suspended(True)
         if self._install_tasks:
             return
         await self._async_process_pending_reload()
@@ -339,8 +348,18 @@ class IntegrationRuntime:
         requested_version: str | None,
         progress: Callable[[int], None],
     ) -> InstallResult:
-        if self.snapshot[CONF_OFFLINE]:
+        # The entry can be committed before its update listener runs. Authorize
+        # new work against that latest state while leaving active installs alone.
+        latest = self.entry.data
+        if self.snapshot[CONF_OFFLINE] or latest.get(CONF_OFFLINE, False):
             raise InstallationError(STATUS_DEFERRED_OFFLINE)
+        if (
+            latest.get(CONF_USE_MANUAL_IMAGE, False)
+            != self.snapshot[CONF_USE_MANUAL_IMAGE]
+            or latest.get(CONF_REPOSITORY_URL, DEFAULT_REPOSITORY_URL)
+            != self.snapshot[CONF_REPOSITORY_URL]
+        ):
+            raise InstallationError(STATUS_IMAGE_CHANGED)
         current = self.mqtt.runtime.get(floor_id)
         if current is None:
             raise InstallationError(STATUS_OTA_ENDPOINT_UNKNOWN)
@@ -441,7 +460,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if dict(updated_entry.data) == loaded_snapshot:
             return
         loaded_snapshot = deepcopy(dict(updated_entry.data))
-        await runtime.async_request_reload()
+        await runtime.async_request_reload(loaded_snapshot)
 
     entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
     return True

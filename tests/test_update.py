@@ -7,10 +7,10 @@ import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
-from fakes import FakeEntry, FakeHass, add_upload, node_payload
+from fakes import FakeConfigEntries, FakeEntry, FakeHass, add_upload, node_payload
 from homeassistant.exceptions import HomeAssistantError
 
 import custom_components.home_ventilation as integration
@@ -25,6 +25,7 @@ from custom_components.home_ventilation.const import (
     DEFAULT_REPOSITORY_URL,
     DOMAIN,
     STATUS_CHECKSUM_MISMATCH,
+    STATUS_DEFERRED_OFFLINE,
     STATUS_IMAGE_CHANGED,
     STATUS_OTA_AUTH_FAILED,
     STATUS_OTA_PROTOCOL_ERROR,
@@ -240,7 +241,12 @@ class FakeInstallImages:
 def _install_runtime(events: list[str]) -> IntegrationRuntime:
     """Build the real runtime around fake MQTT/image/OTA boundaries."""
     runtime = IntegrationRuntime.__new__(IntegrationRuntime)
-    runtime.snapshot = {CONF_OFFLINE: False, CONF_USE_MANUAL_IMAGE: False}
+    runtime.snapshot = {
+        CONF_OFFLINE: False,
+        CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+        CONF_USE_MANUAL_IMAGE: False,
+    }
+    runtime.entry = FakeEntry(deepcopy(runtime.snapshot))
     image = FirmwareImage("2.0.0", "a" * 64, 5, "github", data=b"image")
     runtime._repository_candidate = ReleaseCandidate(
         image,
@@ -500,6 +506,7 @@ def test_manual_replace_changes_offer_and_install_identity(
         first_identity = deepcopy(entry.data[CONF_MANUAL_IMAGE_IDENTITY])
         runtime = IntegrationRuntime.__new__(IntegrationRuntime)
         runtime.snapshot = deepcopy(entry.data)
+        runtime.entry = entry
         runtime.image_store = ImageStore(hass, tmp_path / "home_ventilation")
         runtime._manual_image = None
         runtime._manual_error = None
@@ -850,7 +857,8 @@ def test_entry_listener_reloads_once_per_snapshot(
             async def async_stop(self) -> None:
                 return None
 
-            async def async_request_reload(self) -> None:
+            async def async_request_reload(self, snapshot: Any) -> None:
+                del snapshot
                 await self.hass.config_entries.async_reload(self.entry.entry_id)
 
         monkeypatch.setattr(integration, "IntegrationRuntime", FakeSetupRuntime)
@@ -887,123 +895,519 @@ def test_entry_listener_reloads_once_per_snapshot(
     asyncio.run(run())
 
 
+class BlockingRepositoryResponse:
+    """Hold repository HTTP open until released or cancelled."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.status = 404
+        self.headers: dict[str, str] = {}
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = False
+
+    async def __aenter__(self) -> Self:
+        self.entered.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        del args
+
+
+class BlockingRepositorySession:
+    """Record every request and block each response in its context manager."""
+
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+        self.responses: list[BlockingRepositoryResponse] = []
+
+    def get(self, url: str, **kwargs: Any) -> BlockingRepositoryResponse:
+        del kwargs
+        self.requests.append(url)
+        response = BlockingRepositoryResponse(url)
+        self.responses.append(response)
+        return response
+
+
+class ReloadMQTT:
+    """Two-probe MQTT fake with controllable OTA pushes."""
+
+    def __init__(
+        self, hass: Any, floors: dict[str, FloorConfig], callback: Any
+    ) -> None:
+        del hass, callback
+        self.discovered: list[Any] = []
+        self.runtime = {
+            floor_id: FloorRuntime(
+                config=config,
+                node=NodeState.from_payload(
+                    floor_id,
+                    json.loads(node_payload(floor_id, port=8266 + index)),
+                ),
+            )
+            for index, (floor_id, config) in enumerate(floors.items())
+        }
+
+    async def async_start(self) -> None:
+        return None
+
+    def async_stop(self) -> None:
+        return None
+
+    async def async_probe_install_state(self, floor_id: str) -> None:
+        del floor_id
+
+    async def async_probe_node(self, floor_id: str) -> NodeState:
+        node = self.runtime[floor_id].node
+        assert node is not None
+        return node
+
+    async def async_wait_for_version(
+        self,
+        floor_id: str,
+        target: str,
+        previous: NodeState,
+        *,
+        push: Any = None,
+    ) -> NodeState:
+        if push is not None:
+            await push()
+        return NodeState(
+            floor_id, target, previous.ip, previous.ota_port, previous.hostname
+        )
+
+
+class NotifyingConfigEntries(FakeConfigEntries):
+    """Schedule real entry listeners like HA's async_update_entry."""
+
+    def __init__(self, hass: FakeHass, entries: list[FakeEntry]) -> None:
+        super().__init__(entries)
+        self.hass = hass
+        self.listener_tasks: list[asyncio.Task[Any]] = []
+
+    def async_update_entry(
+        self,
+        entry: FakeEntry,
+        *,
+        data: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> bool:
+        changed = super().async_update_entry(entry, data=data, options=options)
+        if changed:
+            for listener in list(entry.update_listeners):
+                self.listener_tasks.append(
+                    self.hass.async_create_task(
+                        listener(self.hass, entry),
+                        name="config entry update listener",
+                        eager_start=True,
+                    )
+                )
+        return changed
+
+    async def async_drain_listeners(self) -> None:
+        """Wait until all currently scheduled entry listeners finish."""
+        while self.listener_tasks:
+            tasks = self.listener_tasks
+            self.listener_tasks = []
+            await asyncio.gather(*tasks)
+
+
+class ControlledOTAClient:
+    """Block one identified floor's upload without cancelling it on saves."""
+
+    def __init__(self, owner: Any, floor_id: str) -> None:
+        self.owner = owner
+        self.floor_id = floor_id
+
+    async def async_upload(self) -> None:
+        self.owner.pushes.append(self.floor_id)
+        self.owner.started[self.floor_id].set()
+        await self.owner.release[self.floor_id].wait()
+
+
+class ControlledOTA:
+    """Construct blocking clients and record every actual OTA push."""
+
+    def __init__(self, floor_ids: tuple[str, ...]) -> None:
+        self.floor_ids = floor_ids
+        self.started = {floor_id: asyncio.Event() for floor_id in floor_ids}
+        self.release = {floor_id: asyncio.Event() for floor_id in floor_ids}
+        self.pushes: list[str] = []
+
+    def client(self, host: str, port: int, *args: Any) -> ControlledOTAClient:
+        del host, args
+        index = port - 8266
+        return ControlledOTAClient(self, self.floor_ids[index])
+
+
+async def _wait_for_condition(predicate: Any) -> None:
+    """Advance the event loop until a deterministic fake state is visible."""
+    for _ in range(100):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition did not become true")
+
+
+async def _setup_reload_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    floor_ids: tuple[str, ...] = ("ground", "upper"),
+) -> tuple[
+    FakeHass,
+    NotifyingConfigEntries,
+    FakeEntry,
+    IntegrationRuntime,
+    BlockingRepositorySession,
+]:
+    """Set up the real listener/runtime/poller around controlled HTTP and MQTT."""
+    entry = FakeEntry(
+        {
+            CONF_FLOORS: [
+                {"floor_id": floor_id, "ota_password": "secret"}
+                for floor_id in floor_ids
+            ],
+            CONF_OFFLINE: False,
+            CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
+            CONF_USE_MANUAL_IMAGE: False,
+        }
+    )
+    hass = FakeHass(tmp_path, [entry])
+    manager = NotifyingConfigEntries(hass, [entry])
+    hass.config_entries = manager
+    session = BlockingRepositorySession()
+    monkeypatch.setattr(integration, "async_get_clientsession", lambda hass: session)
+    monkeypatch.setattr(integration, "MqttFloorManager", ReloadMQTT)
+
+    async def forward(entry_arg: Any, platforms: Any) -> None:
+        del entry_arg, platforms
+
+    monkeypatch.setattr(manager, "async_forward_entry_setups", forward, raising=False)
+    assert await integration.async_setup_entry(hass, entry)
+    runtime = hass.data[DOMAIN][entry.entry_id]
+
+    async def fast_sleep(delay: float) -> None:
+        del delay
+        await asyncio.sleep(0)
+
+    runtime.poller._sleep = fast_sleep
+    await _wait_for_condition(lambda: bool(session.responses))
+    await asyncio.wait_for(session.responses[0].entered.wait(), timeout=1)
+    image = FirmwareImage("2.0.0", "a" * 64, 5, "github", data=b"image")
+    runtime._repository_candidate = ReleaseCandidate(
+        image,
+        "v2.0.0",
+        "https://github.com/zwarf12/ha-esp-home-ventilation/releases/tag/v2.0.0",
+        "v2.0.0",
+    )
+    runtime.image_store = FakeInstallImages([])  # type: ignore[assignment]
+    return hass, manager, entry, runtime, session
+
+
+async def _save_reload_settings(
+    hass: FakeHass,
+    manager: NotifyingConfigEntries,
+    entry: FakeEntry,
+    flow_id: str,
+    *,
+    offline: bool,
+    repository_url: str,
+    manual: bool,
+) -> None:
+    """Save through the real options flow and finish its scheduled listener."""
+    flow = HomeVentilationOptionsFlow()
+    flow.hass = hass
+    flow.handler = entry.entry_id
+    flow.flow_id = flow_id
+    flow.context = {"source": "options"}
+    result = await flow.async_step_settings(
+        {
+            CONF_OFFLINE: offline,
+            CONF_REPOSITORY_URL: repository_url,
+            CONF_USE_MANUAL_IMAGE: manual,
+        }
+    )
+    assert result["type"].value == "create_entry"
+    await manager.async_drain_listeners()
+
+
 def test_entry_listener_defers_and_coalesces_reload_during_two_installs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Options saves never cancel blocked transfers on either floor."""
+    """Urgent saves stop HTTP, preserve OTAs, and coalesce one latest reload."""
 
     async def run() -> None:
-        entry = FakeEntry(
-            {
-                CONF_FLOORS: [
-                    {"floor_id": "ground", "ota_password": "secret"},
-                    {"floor_id": "upper", "ota_password": "secret"},
-                ],
-                CONF_OFFLINE: False,
-                CONF_REPOSITORY_URL: DEFAULT_REPOSITORY_URL,
-                CONF_USE_MANUAL_IMAGE: False,
-            }
+        hass, manager, entry, runtime, session = await _setup_reload_runtime(
+            tmp_path, monkeypatch
         )
-        hass = FakeHass(tmp_path, [entry])
-        monkeypatch.setattr(integration, "async_get_clientsession", lambda hass: None)
-
-        async def no_start(self: IntegrationRuntime) -> None:
-            del self
-
-        async def forward(entry_arg: Any, platforms: Any) -> None:
-            del entry_arg, platforms
-
-        monkeypatch.setattr(IntegrationRuntime, "async_start", no_start)
-        monkeypatch.setattr(
-            hass.config_entries, "async_forward_entry_setups", forward, raising=False
-        )
-        assert await integration.async_setup_entry(hass, entry)
-        runtime = hass.data[DOMAIN][entry.entry_id]
-        image = FirmwareImage("2.0.0", "a" * 64, 5, "github", data=b"image")
-        runtime._repository_candidate = ReleaseCandidate(
-            image, "v2.0.0", "https://github.com/example/project", "v2.0.0"
-        )
-        runtime.image_store = FakeInstallImages([])  # type: ignore[assignment]
-
-        class TwoFloorMQTT:
-            def __init__(self) -> None:
-                self.runtime = {
-                    floor_id: FloorRuntime(
-                        config=FloorConfig(floor_id, "secret"),
-                        node=NodeState.from_payload(
-                            floor_id,
-                            json.loads(node_payload(floor_id, port=8266 + index)),
-                        ),
-                    )
-                    for index, floor_id in enumerate(("ground", "upper"))
-                }
-
-            async def async_probe_install_state(self, floor_id: str) -> None:
-                del floor_id
-
-            async def async_probe_node(self, floor_id: str) -> NodeState:
-                node = self.runtime[floor_id].node
-                assert node is not None
-                return node
-
-            async def async_wait_for_version(
-                self,
-                floor_id: str,
-                target: str,
-                previous: NodeState,
-                *,
-                push: Any = None,
-            ) -> NodeState:
-                if push is not None:
-                    await push()
-                return NodeState(
-                    floor_id, target, previous.ip, previous.ota_port, previous.hostname
-                )
-
-        runtime.mqtt = TwoFloorMQTT()  # type: ignore[assignment]
-        started = {floor_id: asyncio.Event() for floor_id in ("ground", "upper")}
-        release = asyncio.Event()
-
-        class BlockingClient:
-            def __init__(self, host: str, port: int, *args: Any) -> None:
-                del host
-                self.floor_id = "ground" if port == 8266 else "upper"
-
-            async def async_upload(self) -> None:
-                started[self.floor_id].set()
-                await release.wait()
-
-        monkeypatch.setattr(integration, "ArduinoOTAClient", BlockingClient)
+        ota = ControlledOTA(("ground", "upper"))
+        monkeypatch.setattr(integration, "ArduinoOTAClient", ota.client)
         installs = [
             asyncio.create_task(
                 runtime.async_install(floor_id, None, lambda value: None)
             )
             for floor_id in ("ground", "upper")
         ]
-        await asyncio.gather(*(event.wait() for event in started.values()))
+        await asyncio.gather(*(event.wait() for event in ota.started.values()))
         assert len(runtime._install_tasks) == 2
-        listener = entry.update_listeners[0]
+        poller_task = runtime.poller._task
+        assert poller_task is not None and not poller_task.done()
+        first_response = session.responses[0]
+        new_url = "https://github.com/example/project"
 
-        entry.data = {**entry.data, CONF_OFFLINE: True}
-        await listener(hass, entry)
-        entry.data = {
-            **entry.data,
-            CONF_REPOSITORY_URL: "https://github.com/example/project",
-        }
-        await listener(hass, entry)
-        await listener(hass, entry)  # Identical snapshot remains a no-op.
-        assert hass.config_entries.reloads == []
+        await _save_reload_settings(
+            hass,
+            manager,
+            entry,
+            "offline",
+            offline=True,
+            repository_url=DEFAULT_REPOSITORY_URL,
+            manual=False,
+        )
+        assert not runtime.repository.enabled
+        assert runtime.poller._suspended
+        assert runtime.poller._task is None
+        assert poller_task.done()
+        assert first_response.cancelled
+        assert runtime._repository_candidate is None
+        assert runtime.offered_image is None
+        assert runtime.snapshot[CONF_OFFLINE] is False
+
+        await _save_reload_settings(
+            hass,
+            manager,
+            entry,
+            "repository",
+            offline=True,
+            repository_url=new_url,
+            manual=False,
+        )
+        await entry.update_listeners[0](hass, entry)  # Identical data: no-op.
+        assert manager.reloads == []
         assert all(not task.done() and not task.cancelled() for task in installs)
         assert runtime._reload_pending
 
-        release.set()
-        results = await asyncio.gather(*installs)
-        assert [result.status for result in results] == [STATUS_VERIFIED] * 2
+        # Releasing the old response and attempting to wake the suspended poller
+        # cannot produce another request or a replacement poller before reload.
+        request_count = len(session.requests)
+        first_response.release.set()
+        runtime.poller.async_start()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len(session.requests) == request_count
+        assert runtime.poller._task is None
+
+        original_reload = manager.async_reload
+        new_runtimes: list[IntegrationRuntime] = []
+
+        async def reload_latest(entry_id: str) -> bool:
+            await original_reload(entry_id)
+            new_runtime = IntegrationRuntime(
+                hass, entry, integration._validated_snapshot(dict(entry.data))
+            )
+            new_runtimes.append(new_runtime)
+            hass.data[DOMAIN][entry_id] = new_runtime
+            return True
+
+        monkeypatch.setattr(manager, "async_reload", reload_latest)
+        ota.release["ground"].set()
+        assert (await installs[0]).status == STATUS_VERIFIED
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert manager.reloads == []
+        assert not installs[1].done()
+
+        ota.release["upper"].set()
+        assert (await installs[1]).status == STATUS_VERIFIED
+        await _wait_for_condition(lambda: bool(manager.reloads))
         for _ in range(3):
             await asyncio.sleep(0)
-        assert hass.config_entries.reloads == [entry.entry_id]
-        assert hass.task_eager_starts == [False]
+        assert manager.reloads == [entry.entry_id]
+        assert len(new_runtimes) == 1
+        assert new_runtimes[0].snapshot[CONF_OFFLINE] is True
+        assert new_runtimes[0].snapshot[CONF_REPOSITORY_URL] == new_url
+        assert runtime.snapshot[CONF_OFFLINE] is False
+        assert runtime.snapshot[CONF_REPOSITORY_URL] == DEFAULT_REPOSITORY_URL
+        assert hass.task_eager_starts.count(False) == 1
         assert not runtime._reload_pending
         assert not runtime._install_tasks
+
+    asyncio.run(run())
+
+
+def test_offline_rejects_new_and_queued_installs_but_active_ota_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Latest offline state fails closed without stranding tracked tasks."""
+
+    async def run() -> None:
+        hass, manager, entry, runtime, session = await _setup_reload_runtime(
+            tmp_path, monkeypatch
+        )
+        ota = ControlledOTA(("ground", "upper"))
+        monkeypatch.setattr(integration, "ArduinoOTAClient", ota.client)
+        active = asyncio.create_task(
+            runtime.async_install("ground", None, lambda value: None)
+        )
+        await ota.started["ground"].wait()
+        await _save_reload_settings(
+            hass,
+            manager,
+            entry,
+            "offline",
+            offline=True,
+            repository_url=DEFAULT_REPOSITORY_URL,
+            manual=False,
+        )
+        assert session.responses[0].cancelled
+
+        upper = asyncio.create_task(
+            runtime.async_install("upper", None, lambda value: None)
+        )
+        with pytest.raises(InstallationError) as caught:
+            await upper
+        assert caught.value.status == STATUS_DEFERRED_OFFLINE
+        assert len(runtime._install_tasks) == 1
+
+        queued = asyncio.create_task(
+            runtime.async_install("ground", None, lambda value: None)
+        )
+        await _wait_for_condition(lambda: len(runtime._install_tasks) == 2)
+        assert not queued.done()
+        assert ota.pushes == ["ground"]
+
+        ota.release["ground"].set()
+        assert (await active).status == STATUS_VERIFIED
+        with pytest.raises(InstallationError) as caught:
+            await queued
+        assert caught.value.status == STATUS_DEFERRED_OFFLINE
+        await _wait_for_condition(lambda: bool(manager.reloads))
+        assert manager.reloads == [entry.entry_id]
+        assert ota.pushes == ["ground"]
+        assert not runtime._install_tasks
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("repository_url", "manual"),
+    [
+        ("https://github.com/example/project", False),
+        (DEFAULT_REPOSITORY_URL, True),
+    ],
+    ids=("repository-url", "manual-source"),
+)
+def test_source_changes_suspend_old_repository_and_reject_new_installs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    repository_url: str,
+    manual: bool,
+) -> None:
+    """URL and manual-source saves invalidate old contact and candidates."""
+
+    async def run() -> None:
+        hass, manager, entry, runtime, session = await _setup_reload_runtime(
+            tmp_path, monkeypatch
+        )
+        ota = ControlledOTA(("ground", "upper"))
+        monkeypatch.setattr(integration, "ArduinoOTAClient", ota.client)
+        active = asyncio.create_task(
+            runtime.async_install("ground", None, lambda value: None)
+        )
+        await ota.started["ground"].wait()
+        poller_task = runtime.poller._task
+        assert poller_task is not None
+
+        await _save_reload_settings(
+            hass,
+            manager,
+            entry,
+            "source",
+            offline=False,
+            repository_url=repository_url,
+            manual=manual,
+        )
+        assert not runtime.repository.enabled
+        assert runtime.poller._suspended
+        assert runtime.poller._task is None
+        assert poller_task.done()
+        assert session.responses[0].cancelled
+        assert runtime._repository_candidate is None
+        assert runtime.snapshot[CONF_REPOSITORY_URL] == DEFAULT_REPOSITORY_URL
+        assert runtime.snapshot[CONF_USE_MANUAL_IMAGE] is False
+
+        request_count = len(session.requests)
+        session.responses[0].release.set()
+        runtime.poller.async_start()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len(session.requests) == request_count
+
+        new_install = asyncio.create_task(
+            runtime.async_install("upper", None, lambda value: None)
+        )
+        with pytest.raises(InstallationError) as caught:
+            await new_install
+        assert caught.value.status == STATUS_IMAGE_CHANGED
+        assert ota.pushes == ["ground"]
+        assert not active.done()
+
+        ota.release["ground"].set()
+        assert (await active).status == STATUS_VERIFIED
+        await _wait_for_condition(lambda: bool(manager.reloads))
+        assert manager.reloads == [entry.entry_id]
+        assert entry.data[CONF_REPOSITORY_URL] == repository_url
+        assert entry.data[CONF_USE_MANUAL_IMAGE] is manual
+        assert ota.pushes == ["ground"]
+        assert not runtime._install_tasks
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({CONF_OFFLINE: True}, STATUS_DEFERRED_OFFLINE),
+        (
+            {CONF_REPOSITORY_URL: "https://github.com/example/project"},
+            STATUS_IMAGE_CHANGED,
+        ),
+        ({CONF_USE_MANUAL_IMAGE: True}, STATUS_IMAGE_CHANGED),
+    ],
+    ids=("offline", "repository-url", "manual-source"),
+)
+def test_install_authorization_uses_latest_entry_before_listener(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, Any],
+    expected: str,
+) -> None:
+    """A committed save blocks authorization even before its listener runs."""
+
+    async def run() -> None:
+        hass, manager, entry, runtime, session = await _setup_reload_runtime(
+            tmp_path, monkeypatch, ("ground",)
+        )
+        ota = ControlledOTA(("ground",))
+        monkeypatch.setattr(integration, "ArduinoOTAClient", ota.client)
+        entry.data = {**entry.data, **changes}
+
+        with pytest.raises(InstallationError) as caught:
+            await runtime.async_install("ground", None, lambda value: None)
+        assert caught.value.status == expected
+        assert ota.pushes == []
+        assert not runtime._install_tasks
+        assert runtime.repository.enabled
+        assert not runtime.poller._suspended
+
+        await entry.update_listeners[0](hass, entry)
+        assert runtime.poller._suspended
+        assert session.responses[0].cancelled
+        assert manager.reloads == [entry.entry_id]
 
     asyncio.run(run())

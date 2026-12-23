@@ -14,7 +14,8 @@ configuration backups, credentials, or firmware binaries.
   installation, is normal. It clears the candidate and does not stop later
   polling.
 - **Offline** mode means zero repository contact and cancels polling and
-  in-flight requests. No installation is permitted while it is enabled.
+  in-flight repository requests. An already-active OTA install may finish;
+  new installations are blocked while it is enabled.
 - Repository candidates must be non-draft, non-prerelease strict `vX.Y.Z`
   releases with exactly the required version, tag, metadata, FQBN, core, size,
   asset, and SHA-256 checks. The four assets are `firmware.bin`, `version.txt`,
