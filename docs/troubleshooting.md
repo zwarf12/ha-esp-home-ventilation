@@ -125,6 +125,23 @@ ID; remove only the specifically identified stale topics after confirming the
 new configuration. **MQTT discovery** also depends on the Home Assistant MQTT
 integration being enabled and connected to the same broker.
 
+### Install error: MQTT unavailable vs repository unavailable
+
+Two different install errors look similar but have different causes:
+
+- **`mqtt_unavailable`** — the integration could not subscribe to the floor's
+  MQTT topics (for example the Home Assistant MQTT integration is unloaded,
+  not connected to the broker, or subscription setup failed). No repository
+  operation is involved. Check **Settings → Devices & services → MQTT** and the
+  broker connection, then retry the install.
+- **Repository contact unavailable / offline** (`offline` status) — the
+  GitHub repository could not be reached, offline mode is enabled, or rate
+  limiting/backoff is active. See "Update not offered" above; this error is
+  about release download, not MQTT.
+
+If an install fails with `mqtt_unavailable`, fixing the broker/MQTT integration
+and retrying is sufficient; no repository or image change is needed.
+
 ## Display and local input
 
 The HT16K33 display blanks after **30 seconds** without local button or rotary
